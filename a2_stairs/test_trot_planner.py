@@ -38,6 +38,43 @@ class TrotContactTest(unittest.TestCase):
         self.assertEqual(ref.preview_base_pos.shape,(self.p.horizon,3))
         self.assertGreater(np.ptp(ref.preview_base_pos[:,0]), .015)
 
+    def test_body_pitch_follows_stair_flight_through_staggered_touchdowns(self):
+        p = self.p
+        x = .40
+        height, grade = p._terrain_profile(x)
+        self.assertAlmostEqual(grade, 1.)
+        self.assertAlmostEqual(p._terrain_profile(x+.01)[0] - height, .01)
+        feet = self.feet.copy()
+        feet[:, 0] += x - feet[:, 0].mean()
+        _, rpy = p._pose(feet, feet, -1)
+        feet[0, 2] += .20
+        _, after = p._pose(feet, feet, -1)
+        np.testing.assert_allclose(after, rpy)
+        self.assertAlmostEqual(np.rad2deg(-rpy[1]), 32.)
+        self.assertEqual(p._terrain_profile(-1.)[1], 0.)
+        self.assertEqual(p._terrain_profile(2.)[1], 0.)
+
+    def test_curved_swing_advances_through_apex_and_clears_nosing(self):
+        planner = self.p
+        left, right = PAIRS[0]
+        planner.feet[left] = [-.065, .205, .032]
+        planner.feet[right] = [-.135, -.205, .032]
+        goals = planner.feet.copy()
+        goals[left] += [.13, 0., .20]
+        goals[right] += [.07, 0., 0.]
+        for u, expected in ((0., planner.feet), (1., goals)):
+            pos, vel, acc = planner._path(u, goals)
+            np.testing.assert_allclose(pos, expected, atol=1e-12)
+            np.testing.assert_allclose(vel, 0., atol=1e-12)
+            np.testing.assert_allclose(acc, 0., atol=1e-12)
+        for u in np.linspace(.4, .6, 11):
+            _, vel, _ = planner._path(u, goals)
+            self.assertGreater(min(vel[left, 0], vel[right, 0]), .05)
+        # Sphere centre crossing the leading edge of a 20 cm tread.
+        samples = [planner._path(u, goals)[0][left] for u in np.linspace(0., 1., 121)]
+        edge = min(samples, key=lambda point: abs(point[0]))
+        self.assertGreater(edge[2] - .032 - .20, .015)
+
     def test_single_touchdown_stays_in_same_pair(self):
         p = self.p
         ref = p.update(self.liftoff,self.feet,self.base,[0]*4)

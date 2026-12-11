@@ -25,8 +25,8 @@ class TrotReference(Reference):
 
 
 class TrotPlanner(Planner):
-    swing_time = .44
-    shift_time = .65
+    swing_time = .41
+    shift_time = .61
     horizon = 30
     preview_dt = .08
 
@@ -54,21 +54,32 @@ class TrotPlanner(Planner):
         legs = list(self.pair)
         a, b = self.feet[legs], goals[legs]
         t = max(0., min(1., u))
-        # Clearance peak is different for the ground and stair-crossing foot.
-        apex = np.maximum(a[:,2], b[:,2]) + .045
-        mid_a, mid_b = a.copy(), b.copy()
-        mid_a[:,2] = apex
-        mid_b[:,2] = apex
-        knots = (0., .36, .73, 1.)
-        nodes = (a, mid_a, mid_b, b)
-        k = (0 if t < knots[1] else 1 if t < knots[2] else 2)
-        duration = knots[k+1]-knots[k]
-        s,v,h = blend((t-knots[k])/duration)
-        delta = nodes[k+1]-nodes[k]
-        pos[legs] = nodes[k] + s*delta
-        vel[legs] = delta*v/(duration*self.swing_time)
-        acc[legs] = delta*h/(duration*self.swing_time)**2
-        return pos,vel,acc
+        for leg, start, goal in zip(legs, a, b):
+            climbing = goal[2] - start[2] > .05
+            # A rising foot starts forward after liftoff so the sphere clears
+            # the next nosing. Horizontal motion continues through the apex.
+            delay = .26 if climbing else 0.
+            peak = .48 if climbing else .5
+            height = max(start[2], goal[2]) + (.044 if climbing else .030)
+            xy, xy_rate, xy_acc = blend((t-delay)/(1.-delay))
+            span = self.swing_time * (1.-delay)
+            delta = goal[:2] - start[:2]
+            pos[leg, :2] = start[:2] + xy * delta
+            vel[leg, :2] = xy_rate * delta / span
+            acc[leg, :2] = xy_acc * delta / span**2
+            if t <= peak:
+                u, length = t / peak, peak
+                low, high = start[2], height
+            else:
+                length = 1. - peak
+                u = (t - peak) / length
+                low, high = height, goal[2]
+            z, z_rate, z_acc = blend(u)
+            span = self.swing_time * length
+            pos[leg, 2] = low + (high-low) * z
+            vel[leg, 2] = (high-low) * z_rate / span
+            acc[leg, 2] = (high-low) * z_acc / span**2
+        return pos, vel, acc
 
     def _station_goals(self):
         # Two safe placements per tread allow each side to transfer at a
@@ -101,11 +112,44 @@ class TrotPlanner(Planner):
             goal_ids[leg] = sid
         return goals,goal_ids
 
+    def _terrain_profile(self, x):
+        """Height and grade of the stair centerline averaged over a trunk length."""
+        floor, first = self.stairs.surfaces[:2]
+        last = self.stairs.surfaces[self.stairs.steps]
+        depth = first.xmax - first.xmin
+        slope = (first.z - floor.z) / depth
+        lo = .5 * (first.xmin + first.xmax) - depth
+        if abs(slope) < 1e-9:
+            return floor.z, 0.
+        hi = lo + (last.z - floor.z) / slope
+        width = .48
+
+        def hinge(s):
+            # Integral of a linear grade transition from zero to one.
+            return (max(s + width / 2, 0.)**2 - max(s - width / 2, 0.)**2) / (2 * width)
+
+        height = floor.z + slope * (hinge(x - lo) - hinge(x - hi))
+        grade = slope * (np.clip((x - lo) / width + .5, 0., 1.) -
+                         np.clip((x - hi) / width + .5, 0., 1.))
+        return height, grade
+
+    def _pose(self, start, end, leg):
+        # Independent left/right touchdown heights alternate by a full riser.
+        # Fit trunk pitch to the flight instead of following that height difference.
+        body, rpy = super()._pose(start, end, leg)
+        terrain_height, grade = self._terrain_profile(body[0])
+        body[2] = terrain_height + .37
+        rpy[1] = -np.clip(grade, -1., 1.) * np.deg2rad(32.)
+        return body, rpy
+
     def _balance(self, body,rpy,points,normal,anchor):
         # Project the full-robot COM onto the horizontal projection of the support
         # diagonal using FK. This includes the mass of the moving legs.
         pos = body.copy()
-        pos[:2] -= np.dot(pos[:2]-anchor,normal)*normal
+        # Bias the correction laterally, so alternate support diagonals cause
+        # less fore-aft recoil. Its dot product with the line normal is one.
+        correction = .60 * normal + .40 * np.array([0., 1. / normal[1]])
+        pos[:2] -= np.dot(pos[:2]-anchor,normal)*correction
         rot = rotation(rpy)
         for _ in range(3):
             angles = leg_angles(pos,rot,points)
@@ -117,17 +161,19 @@ class TrotPlanner(Planner):
             mujoco.mj_kinematics(self.check_model,self.check_data)
             mujoco.mj_comPos(self.check_model,self.check_data)
             com = self.check_data.subtree_com[self.body_id,:2]
-            pos[:2] -= np.dot(com-anchor,normal)*normal
+            pos[:2] -= np.dot(com-anchor,normal)*correction
         return pos if self._clear_configuration(pos,rpy,points) else None
 
     def _candidate(self, body,rpy):
         st = [i for i in range(4) if i not in self.pair]
         line = self.feet[st[0],:2] - self.feet[st[1],:2]
         normal = np.array([-line[1],line[0]]) / np.linalg.norm(line)
+        _, grade = self._terrain_profile(.5 * (self.feet + self.goals).mean(axis=0)[0])
+        travel = .03 * np.array([1., 0., grade])
         samples = []
         for u in np.linspace(0.,1.,9):
             points = self._path(u)[0]
-            balanced = self._balance(body,rpy,points,normal,self.feet[st[0],:2])
+            balanced = self._balance(body + (u-.5)*travel,rpy,points,normal,self.feet[st[0],:2])
             if balanced is None:
                 return None
             samples.append(balanced)
