@@ -35,7 +35,8 @@ def simulate(args):
         planner = Planner(stair, feet, base, model=planning_geometry)
     mpc = ForceMPC(model, gait=args.gait)
     wbc = WholeBodyController(model, dynamics=args.dynamics)
-    ev = Evaluator(model, data, args.out, gait=args.gait)
+    ev = Evaluator(model, data, args.out, gait=args.gait,
+                   platform_walk_distance=planner.platform_walk_distance if args.gait == "trot" else 0.)
     settings = dict(gait=args.gait, steps=args.steps, dx_m=args.dx, dy_m=args.dy, yaw_deg=args.yaw_deg,
                     timestep_s=model.opt.timestep, mpc_period_s=mpc.period,
                     mpc_horizon_s=mpc.horizon*mpc.dt,

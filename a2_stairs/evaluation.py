@@ -143,9 +143,12 @@ class DiagonalSwing:
 class Evaluator:
     """Update after each mj_step. Contact normals point from geom1 towards geom2."""
 
-    def __init__(self, model, data, output_dir, *, save_replay=True, model_path=None, gait="crawl"):
+    def __init__(self, model, data, output_dir, *, save_replay=True, model_path=None, gait="crawl", platform_walk_distance=0.):
         if gait not in ("crawl", "trot"):
             raise ValueError("gait must be crawl or trot")
+        self.platform_walk_distance = platform_walk_distance
+        self.platform_entry_x = None
+        self.platform_entry_time = None
         self.gait = gait
         self.active_pair = None
         self.transfers = []
@@ -411,7 +414,11 @@ class Evaluator:
         if np.any(limited & ((data.ctrl <= limits[:, 0] + .01) | (data.ctrl >= limits[:, 1] - .01))):
             self.saturation_steps += 1
         landed = (self.support_ids == self.steps + 1).all()
-        stable = (zero_command and landed and np.linalg.norm(data.qvel[:3]) < .05 and
+        if landed and self.platform_entry_x is None:
+            self.platform_entry_x = float(data.qpos[0])
+            self.platform_entry_time = t
+        walked = self.platform_entry_x is not None and data.qpos[0] - self.platform_entry_x >= self.platform_walk_distance
+        stable = (zero_command and landed and (self.platform_walk_distance == 0. or walked) and np.linalg.norm(data.qvel[:3]) < .05 and
                   np.linalg.norm(data.qvel[3:6]) < .10)
         if stable and self.stable_since is None:
             self.stable_since = t
@@ -458,7 +465,10 @@ class Evaluator:
         if self.gait == "trot":
             completed = [r for r in self.transfers if r["complete"]]
             offsets = [r["touchdown_offset_s"] for r in completed if r["touchdown_offset_s"] is not None]
-            result.update(completed_diagonal_transfers=len(completed),
+            result.update(platform_entry_time_s=self.platform_entry_time,
+                          platform_forward_m=float(data.qpos[0] - self.platform_entry_x) if self.platform_entry_x is not None else None,
+                          platform_walk_target_m=self.platform_walk_distance,
+                          completed_diagonal_transfers=len(completed),
                           verified_diagonal_transfers=sum(r["passed"] for r in completed),
                           min_pair_air_fraction=min((r["both_air_fraction"] for r in completed), default=None),
                           max_pair_touchdown_offset_s=max(offsets, default=None),

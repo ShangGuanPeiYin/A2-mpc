@@ -45,6 +45,7 @@ class TrotReference(Reference):
 
 
 class TrotPlanner(Planner):
+    platform_walk_distance = .8
     rise_scale = .84
     level_lift = .061
     swing_time = .31
@@ -60,6 +61,7 @@ class TrotPlanner(Planner):
         self.goal_ids = self.surface_ids.copy()
         self.landed = np.zeros(4, dtype=bool)
         self.nosing_retraction = np.zeros(4)
+        self.platform_entry_x = None
         self.station = None
         self.obs = None
         self.body_id = model.body('base_link').id
@@ -166,7 +168,7 @@ class TrotPlanner(Planner):
         # Fit trunk pitch to the flight instead of following that height difference.
         body, rpy = super()._pose(start, end, leg)
         terrain_height, grade = self._terrain_profile(body[0])
-        body[2] = terrain_height + .37
+        body[2] = terrain_height + .37 + .015 * blend(grade)[0]
         rpy[1] = -np.clip(grade, -1., 1.) * np.deg2rad(28.)
         return body, rpy
 
@@ -243,7 +245,8 @@ class TrotPlanner(Planner):
         self.feet = measured.copy()
         self.base_from, self.rpy_from = self.base.copy(), self.rpy.copy()
         self.start = t
-        if np.all(self.surface_ids == self.stairs.steps+1):
+        if (self.platform_entry_x is not None and np.all(self.surface_ids == self.stairs.steps+1)
+                and self.measured_base_x >= self.platform_entry_x + self.platform_walk_distance):
             self.phase = 'stand'
             self.pair = ()
             self.base_to,self.rpy_to = self._pose(self.feet,self.feet,-1)
@@ -263,7 +266,9 @@ class TrotPlanner(Planner):
         line = a-b
         n = np.array([-line[1],line[0]]) / np.linalg.norm(line)
         self.next_base[:2] -= n*((self.next_base[:2]-a)@n)
-        self.final_pair = np.all(self.goal_ids == self.stairs.steps+1)
+        self.final_pair = (self.platform_entry_x is not None
+                           and np.all(self.goal_ids == self.stairs.steps+1)
+                           and self.goals[:, 0].mean() >= self.platform_entry_x + self.platform_walk_distance)
         nominal, angles = self._pose(self.feet,self.goals,-1)
         stance_legs = [i for i in range(4) if i not in self.pair]
         diagonal = self.feet[stance_legs[0],:2] - self.feet[stance_legs[1],:2]
@@ -368,7 +373,10 @@ class TrotPlanner(Planner):
         return feet,support,pos,Rotation.from_euler('xyz',rpy).as_matrix(),vel,omega
 
     def update(self,time,feet,base_pos,support_ids):
+        self.measured_base_x = float(base_pos[0])
         ids = np.asarray(support_ids)
+        if self.platform_entry_x is None and np.all(ids == self.stairs.steps + 1):
+            self.platform_entry_x = float(base_pos[0])
         dt = time-self.start
         if self.phase == 'settle' and dt >= .5 and np.all(ids==0):
             self._begin(time,feet)

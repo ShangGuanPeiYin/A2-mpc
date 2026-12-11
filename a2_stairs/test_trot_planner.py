@@ -46,7 +46,10 @@ class TrotContactTest(unittest.TestCase):
         self.assertAlmostEqual(p._terrain_profile(x+.01)[0] - height, .01)
         feet = self.feet.copy()
         feet[:, 0] += x - feet[:, 0].mean()
-        _, rpy = p._pose(feet, feet, -1)
+        body, rpy = p._pose(feet, feet, -1)
+        self.assertAlmostEqual(body[2] - height, .385)
+        flat_body, _ = p._pose(self.feet, self.feet, -1)
+        self.assertAlmostEqual(flat_body[2], .37)
         feet[0, 2] += .20
         _, after = p._pose(feet, feet, -1)
         np.testing.assert_allclose(after, rpy)

@@ -105,6 +105,17 @@ class TrialAcceptanceTests(unittest.TestCase):
         self.assertFalse(self.ev.success)
         np.testing.assert_array_equal(self.ev.support_ids, [-1, -1, -1, -1])
 
+    def test_standing_at_entry_does_not_count_as_platform_walk(self):
+        self.ev.platform_walk_distance = .8
+        self.sample(0., True)
+        self.sample(2.1, True)
+        self.assertFalse(self.ev.success)
+        self.data.qpos[0] += .81
+        self.sample(2.2, True)
+        self.assertFalse(self.ev.success)
+        self.sample(4.3, True)
+        self.assertTrue(self.ev.success)
+
     def test_actual_contact_velocity_counts_tangential_motion(self):
         self.data.qvel[0] = .1
         self.sample(.01, False)
