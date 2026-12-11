@@ -7,7 +7,7 @@
 ![Ubuntu 24.04](https://img.shields.io/badge/Ubuntu-24.04-E95420?logo=ubuntu&logoColor=white)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23662782.svg)](https://doi.org/10.5281/zenodo.23662782)
 
-**English** | [Русский](README_rus.md)
+**English** | [Русский](README_rus.md) | [A2 镂空楼梯仿真与复现](a2_stairs/README.md)
 
 
 An open-source C++ implementation of **Convex Model Predictive Control (MPC)** and **Whole-Body Impulse Control (WBIC)** for quadruped robots, following the approach of the Mini Cheetah controllers. The stack includes **vision-based (perceptive) locomotion** with a height map and appropriate foothold selection. The controller is simulated in **[MuJoCo](https://mujoco.org/)** and has a **[ROS 2](https://docs.ros.org/en/jazzy/index.html)** interface.

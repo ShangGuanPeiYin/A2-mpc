@@ -28,3 +28,7 @@ plotjuggler_layout.xml
 tech_req.md
 AGENTS.md
 # LocomotionControllerDCM/
+
+# Reproducible stair trials and the optional local controller environment
+results/a2_stairs/
+.venv-a2/
