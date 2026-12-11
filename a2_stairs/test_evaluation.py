@@ -9,7 +9,7 @@ import numpy as np
 from scipy.optimize import lsq_linear
 from scipy.spatial.transform import Rotation
 
-from .evaluation import Evaluator, box_clearance
+from .evaluation import DiagonalSwing, Evaluator, box_clearance
 from .model import build_model, initialize
 
 
@@ -27,6 +27,49 @@ class ClearanceTests(unittest.TestCase):
             diff = lsq_linear(np.c_[r, -np.eye(3)], -c, bounds=(-bounds, bounds), tol=1e-13)
             expected.append(np.linalg.norm(diff.fun))
         np.testing.assert_allclose(gap, expected, atol=1e-7)
+
+
+class DiagonalMeasurementsTests(unittest.TestCase):
+    def setUp(self):
+        self.positions = np.zeros((4, 3))
+        goals = np.array([[.2, 0, 0], [.2, 0, 0]])
+        self.transfer = DiagonalSwing(1, (0, 3), goals, [1, 1], self.positions, 0.)
+
+    def sample(self, t, x, air):
+        self.positions[[0, 3], 0] = x
+        clear = np.array([air[0], False, False, air[1]])
+        surfaces = np.where(clear, -1, 1)
+        self.transfer.observe(t, self.positions, clear, surfaces, np.where(clear, 0., 50.))
+
+    def test_staggered_singles_do_not_pass(self):
+        self.sample(.3, (.10, 0), (True, False))
+        self.sample(.5, (.20, .05), (False, True))
+        self.sample(.8, (.20, .20), (False, False))
+        row = self.transfer.result(True)
+        self.assertFalse(row['passed'])
+        self.assertEqual(row['both_air_fraction'], 0.)
+
+    def test_common_air_and_net_progress_with_touchdown_wait(self):
+        self.sample(.6, (.18, .18), (True, True))
+        self.sample(.8, (.20, .19), (False, True))
+        self.sample(1., (.20, .20), (False, False))
+        row = self.transfer.result(True)
+        self.assertTrue(row['passed'])
+        self.assertAlmostEqual(row['both_air_fraction'], .6)
+        self.assertAlmostEqual(row['touchdown_offset_s'], .2)
+        self.assertFalse(self.transfer.result(False)['passed'])
+
+    def test_vertical_lift_toward_higher_tread_is_not_forward_progress(self):
+        self.transfer.goals[:, 2] = .2
+        self.positions[[0, 3], 2] = .2
+        self.sample(.6, (0, 0), (True, True))
+        self.sample(1., (.2, .2), (False, False))
+        self.assertFalse(self.transfer.result(True)['passed'])
+
+    def test_both_feet_must_progress_while_airborne(self):
+        self.sample(.6, (.15, 0), (True, True))
+        self.sample(1., (.20, .20), (False, False))
+        self.assertFalse(self.transfer.result(True)['passed'])
 
 
 class TrialAcceptanceTests(unittest.TestCase):

@@ -28,11 +28,15 @@ def simulate(args):
     initialize(model, data, base, rotation, feet)
     stair = StairModel.from_scene(model, data, args.steps)
     planning_geometry = build_model(steps=args.steps, surfaces=stair.surfaces)
-    planner = Planner(stair, feet, base, model=planning_geometry)
-    mpc = ForceMPC(model)
+    if args.gait == 'trot':
+        from .trot import TrotPlanner
+        planner = TrotPlanner(stair, feet, base, model=planning_geometry)
+    else:
+        planner = Planner(stair, feet, base, model=planning_geometry)
+    mpc = ForceMPC(model, gait=args.gait)
     wbc = WholeBodyController(model, dynamics=args.dynamics)
-    ev = Evaluator(model, data, args.out)
-    settings = dict(steps=args.steps, dx_m=args.dx, dy_m=args.dy, yaw_deg=args.yaw_deg,
+    ev = Evaluator(model, data, args.out, gait=args.gait)
+    settings = dict(gait=args.gait, steps=args.steps, dx_m=args.dx, dy_m=args.dy, yaw_deg=args.yaw_deg,
                     timestep_s=model.opt.timestep, mpc_period_s=mpc.period,
                     mpc_horizon_s=mpc.horizon*mpc.dt,
                     dynamics="pinocchio" if wbc.pin_model is not None else "mujoco",
@@ -46,6 +50,8 @@ def simulate(args):
         while data.time < args.timeout:
             measured_feet = data.site_xpos[foot_ids].copy()
             support = stair.associate_contacts(measured_feet, ev.support_force >= 1.)
+            if args.gait == "trot":
+                planner.observe(data)
             ref = planner.update(data.time, measured_feet, data.xpos[root].copy(), support)
             forces = mpc.compute(data, ref)
             torque = wbc.compute(data, ref.feet, ref.foot_vel, ref.foot_acc,
@@ -57,13 +63,25 @@ def simulate(args):
             # Refresh positions and contact loads at the new time for planning and evaluation.
             mujoco.mj_forward(model, data)
             swing = np.flatnonzero(~ref.stance)
-            failure = ev.update(data, swing_leg=int(swing[0]) if len(swing) else None,
+            pair_args = {}
+            if args.gait == 'trot':
+                pair_args['swing_legs'] = swing
+                if ref.stage == 'swing':
+                    pair_args.update(pair=ref.swing_pair, pair_id=ref.phase_id,
+                                     pair_targets=ref.landing_targets, pair_surfaces=ref.target_ids)
+            failure = ev.update(data, swing_leg=int(swing[0]) if len(swing) else None, **pair_args,
                                 targets=ref.feet, phase=ref.stage, planned_leg=ref.leg, target_surface=ref.target_id,
                                 solver_status=mpc.status, zero_command=ref.done)
-            if args.verbose and (last_stage != (ref.stage, ref.leg, ref.target_id)):
-                print(f'{data.time:7.3f} {ref.stage} leg={ref.leg} surface={ref.target_id} '
-                      f'base={data.xpos[root].round(3)} supports={ev.support_ids}', flush=True)
-                last_stage = (ref.stage, ref.leg, ref.target_id)
+            if args.verbose:
+                if args.gait == 'trot':
+                    contact_plan = tuple((LEGS[i], int(ref.target_ids[i])) for i in ref.swing_pair)
+                else:
+                    contact_plan = ((LEGS[ref.leg], ref.target_id),) if ref.leg >= 0 else ()
+                stage = ref.stage, contact_plan
+                if stage != last_stage:
+                    print(f'{data.time:7.3f} {ref.stage} targets={contact_plan} '
+                          f'base={data.xpos[root].round(3)} supports={ev.support_ids}', flush=True)
+                    last_stage = stage
             if failure or ev.success:
                 reason = failure
                 break
@@ -76,6 +94,7 @@ def simulate(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--gait', choices=('crawl', 'trot'), default='crawl')
     parser.add_argument('--steps', type=int, default=20, choices=range(1, 21), metavar='1..20')
     parser.add_argument('--dx', type=float, default=0.)
     parser.add_argument('--dy', type=float, default=0.)
