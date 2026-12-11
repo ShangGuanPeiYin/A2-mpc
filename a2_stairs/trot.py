@@ -1,15 +1,35 @@
 """Contact-gated, alternating diagonal transfers on reconstructed treads."""
 from dataclasses import dataclass
-from scipy.spatial.transform import Rotation
+from itertools import product
 
 import mujoco
 import numpy as np
+from scipy.interpolate import make_interp_spline
+from scipy.spatial.transform import Rotation
 
 from .pair_feasibility import pair_preview
 from .planner import EDGE_MARGIN, LEFT, RADIUS, Planner, Reference, blend, rotation, leg_angles
 
 
 PAIRS = ((0, 3), (1, 2))
+
+
+def _swing_shape(xz):
+    # Clamped takeoff/landing match the zero world-frame velocity and
+    # acceleration of the foot contact references on both ends.
+    boundary = [(1, np.zeros(2)), (2, np.zeros(2))]
+    shape = make_interp_spline(np.linspace(0., 1., len(xz)), xz, k=5,
+                               bc_type=(boundary, boundary))
+    return shape, shape.derivative(), shape.derivative(2)
+
+
+# Normalized median Go2 foot progress at 20% swing-phase intervals from
+# IndoorStairwell00. Support-foot subtraction cancels trunk translation,
+# and the recorded IMU rotates FK measurements to forward/vertical axes.
+_RISING_SWING = _swing_shape([[0., 0.], [.019, .494], [.097, 1.079],
+                              [.488, 1.331], [.878, 1.346], [1., 1.]])
+_LEVEL_SWING = _swing_shape([[0., 0.], [-.039, .524], [.225, .935],
+                             [.791, .988], [1.014, .560], [1., 0.]])
 
 
 @dataclass
@@ -25,8 +45,10 @@ class TrotReference(Reference):
 
 
 class TrotPlanner(Planner):
-    swing_time = .41
-    shift_time = .61
+    rise_scale = .84
+    level_lift = .061
+    swing_time = .31
+    shift_time = .21
     horizon = 30
     preview_dt = .08
 
@@ -37,6 +59,7 @@ class TrotPlanner(Planner):
         self.goals = self.feet.copy()
         self.goal_ids = self.surface_ids.copy()
         self.landed = np.zeros(4, dtype=bool)
+        self.nosing_retraction = np.zeros(4)
         self.station = None
         self.obs = None
         self.body_id = model.body('base_link').id
@@ -46,40 +69,40 @@ class TrotPlanner(Planner):
         self.obs = data
 
     def _path(self, u, goals=None):
-        """C2 paired swing: both toes rise, traverse their nosings and descend together."""
+        """Retarget the measured Go2 sagittal swing to A2 contact endpoints."""
         goals = self.goals if goals is None else goals
         pos = self.feet.copy()
         vel = np.zeros_like(pos)
         acc = np.zeros_like(pos)
-        legs = list(self.pair)
-        a, b = self.feet[legs], goals[legs]
         t = max(0., min(1., u))
-        for leg, start, goal in zip(legs, a, b):
-            climbing = goal[2] - start[2] > .05
-            # A rising foot starts forward after liftoff so the sphere clears
-            # the next nosing. Horizontal motion continues through the apex.
-            delay = .26 if climbing else 0.
-            peak = .48 if climbing else .5
-            height = max(start[2], goal[2]) + (.044 if climbing else .030)
-            xy, xy_rate, xy_acc = blend((t-delay)/(1.-delay))
-            span = self.swing_time * (1.-delay)
-            delta = goal[:2] - start[:2]
-            pos[leg, :2] = start[:2] + xy * delta
-            vel[leg, :2] = xy_rate * delta / span
-            acc[leg, :2] = xy_acc * delta / span**2
-            if t <= peak:
-                u, length = t / peak, peak
-                low, high = start[2], height
-            else:
-                length = 1. - peak
-                u = (t - peak) / length
-                low, high = height, goal[2]
-            z, z_rate, z_acc = blend(u)
-            span = self.swing_time * length
-            pos[leg, 2] = low + (high-low) * z
-            vel[leg, 2] = (high-low) * z_rate / span
-            acc[leg, 2] = (high-low) * z_acc / span**2
-        return pos, vel, acc
+        s, ds, dds = blend(t)
+        for leg in self.pair:
+            delta = goals[leg] - self.feet[leg]
+            rising = delta[2] > .05
+            shape = _RISING_SWING if rising else _LEVEL_SWING
+            (x, z), (dx, dz), (ddx, ddz) = [curve(t) for curve in shape]
+            pos[leg,:2] += x*delta[:2]
+            vel[leg,:2] = dx*delta[:2]
+            acc[leg,:2] = ddx*delta[:2]
+            retreat = self.nosing_retraction[leg]
+            if retreat > 0.:
+                # Roll back from the thin front edge during ascent. This bump
+                # has zero position, velocity and acceleration at both ends.
+                cutoff = .8
+                phase = min(t / cutoff, 1.)
+                a = phase * (1. - phase)
+                da = 1. - 2. * phase
+                pos[leg, 0] -= retreat * 64. * a**3
+                vel[leg, 0] -= retreat * 192. * a**2 * da / cutoff
+                acc[leg, 0] -= retreat * 384. * a * (da**2 - a) / cutoff**2
+            # The A2 has less room to flex the hind leg at 45 degrees.
+            # Scale the measured arc about its endpoint displacement.
+            scale = self.rise_scale*delta[2] if rising else self.level_lift
+            chord = (delta[2]-scale) if rising else delta[2]
+            pos[leg,2] += chord*s + scale*z
+            vel[leg,2] = chord*ds + scale*dz
+            acc[leg,2] = chord*dds + scale*ddz
+        return pos, vel/self.swing_time, acc/self.swing_time**2
 
     def _station_goals(self):
         # Two safe placements per tread allow each side to transfer at a
@@ -103,12 +126,17 @@ class TrotPlanner(Planner):
             surf = self.stairs.surfaces[sid]
             x = first.xmin + (station + .5) * spacing
             if 0 < sid <= self.stairs.steps:
-                fraction = .325 if station % 2 == 0 else .675
+                fraction = .36 if station % 2 == 0 else .64
                 x = surf.xmin + fraction * (surf.xmax - surf.xmin)
             elif sid == 0:
                 x = min(x, feet[leg, 0] + .18)
+            # Stagger the diagonals along the ascent so successive pairs pass
+            # one another. Leave room at the first nosing for the foot sphere.
+            x += .023 if pair == PAIRS[1] else -.023
+            if sid == 0:
+                x = min(x, first.xmin - .074)
             x = np.clip(x, surf.xmin + EDGE_MARGIN, surf.xmax - EDGE_MARGIN)
-            goals[leg] = [x, .205 if LEFT[leg] else -.205, surf.z + RADIUS]
+            goals[leg] = [x, .185 if LEFT[leg] else -.185, surf.z + RADIUS]
             goal_ids[leg] = sid
         return goals,goal_ids
 
@@ -139,7 +167,7 @@ class TrotPlanner(Planner):
         body, rpy = super()._pose(start, end, leg)
         terrain_height, grade = self._terrain_profile(body[0])
         body[2] = terrain_height + .37
-        rpy[1] = -np.clip(grade, -1., 1.) * np.deg2rad(32.)
+        rpy[1] = -np.clip(grade, -1., 1.) * np.deg2rad(28.)
         return body, rpy
 
     def _balance(self, body,rpy,points,normal,anchor):
@@ -162,6 +190,9 @@ class TrotPlanner(Planner):
             mujoco.mj_comPos(self.check_model,self.check_data)
             com = self.check_data.subtree_com[self.body_id,:2]
             pos[:2] -= np.dot(com-anchor,normal)*correction
+        # A short double-support interval cannot execute a full static shift
+        # between diagonals. Preview the smaller shift through the next landing.
+        pos[:2] = body[:2] + .42 * (pos[:2] - body[:2])
         return pos if self._clear_configuration(pos,rpy,points) else None
 
     def _candidate(self, body,rpy):
@@ -169,7 +200,7 @@ class TrotPlanner(Planner):
         line = self.feet[st[0],:2] - self.feet[st[1],:2]
         normal = np.array([-line[1],line[0]]) / np.linalg.norm(line)
         _, grade = self._terrain_profile(.5 * (self.feet + self.goals).mean(axis=0)[0])
-        travel = .03 * np.array([1., 0., grade])
+        travel = .032 * np.array([1., 0., grade])
         samples = []
         for u in np.linspace(0.,1.,9):
             points = self._path(u)[0]
@@ -236,16 +267,25 @@ class TrotPlanner(Planner):
         nominal, angles = self._pose(self.feet,self.goals,-1)
         stance_legs = [i for i in range(4) if i not in self.pair]
         diagonal = self.feet[stance_legs[0],:2] - self.feet[stance_legs[1],:2]
-        for x in (0., -.030,.030,-.055,.055,-.080,.080):
-            for pitch in (0.,.14,-.12,.28,.42):
-                rpy = angles + [0.,pitch,0.]
-                for dz in (0.,.025,-.025,.05,.075,.10,-.045,.125):
-                    body = nominal + [x,x*diagonal[1]/diagonal[0],dz]
-                    table = self._candidate(body,rpy)
-                    if table is not None:
-                        self.balance_path = table
-                        self.base_to,self.rpy_to = table[0],rpy
-                        return
+        # Stance slip can leave a toe close to the next nosing. Try the Go2
+        # arc first, then retry with a short retreat for the affected feet.
+        near_nosing = [leg for leg in self.pair
+                       if self.goals[leg,2] - self.feet[leg,2] > .05
+                       and self.stairs.surfaces[self.goal_ids[leg]].xmin - self.feet[leg,0] < .05]
+        x_offsets = (0., -.030, .030, -.055, .055, -.080, .080)
+        pitch_offsets = (0., .14, -.12, .28, .42)
+        z_offsets = (0., .025, -.025, .05, .075, .10, -.045, .125)
+        self.nosing_retraction.fill(0.)
+        for retreat in ((0., .045) if near_nosing else (0.,)):
+            self.nosing_retraction[near_nosing] = retreat
+            for x, pitch, dz in product(x_offsets, pitch_offsets, z_offsets):
+                rpy = angles + [0., pitch, 0.]
+                body = nominal + [x, x * diagonal[1] / diagonal[0], dz]
+                table = self._candidate(body, rpy)
+                if table is not None:
+                    self.balance_path = table
+                    self.base_to, self.rpy_to = table[0], rpy
+                    return
         raise RuntimeError(f'no feasible diagonal transfer {self.pair} from {self.surface_ids.tolist()} to {self.goal_ids.tolist()}')
 
     def _pose_at(self,dt):

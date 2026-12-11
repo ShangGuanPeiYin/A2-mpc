@@ -14,9 +14,9 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 
 python -m a2_stairs.model
 python -m unittest discover -s a2_stairs -t . -p 'test_*.py'
-python -m a2_stairs.run --steps 20 --dynamics pinocchio --out results/a2_stairs/standard
-python -m a2_stairs.replay results/a2_stairs/standard --speed 4
-python -m a2_stairs.batch --steps 20 --jobs 4 --out results/a2_stairs/grid
+python -m a2_stairs.run --gait trot --steps 20 --dynamics pinocchio --out results/a2_stairs/standard
+python -m a2_stairs.replay results/a2_stairs/standard --speed 1
+python -m a2_stairs.batch --gait crawl --steps 20 --jobs 4 --out results/a2_stairs/crawl_grid
 ```
 
 单次运行用 `--steps 1` 和 `--steps 4` 可分别复现单级转换和连续换级。起步偏差由 `--dx`、`--dy`（米）和 `--yaw-deg`（度）设置。`--verbose` 打印每次换相。批跑默认使用新的输出目录，执行 3×3×3 组组合，每例保存测量轨迹。任何一例失败，批跑返回非零退出码。如批跑被打断，可用相同代码、相同步数和相同输出目录追加 `--resume`，保留已生成汇总的试验，从起点重跑中断的试验。
@@ -40,20 +40,24 @@ python -m a2_stairs.batch --gait trot --steps 20 --jobs 4 \
 
 每个成对摆动窗从起摆持续到两脚均落地。用足球到碰撞体的实际间隙判定离地（大于 1 mm）。每窗要求两脚共同离地至少 50%，并在共同离地期间各自向最终落点产生水平净进展。记录在 `diagonal_windows.csv`，其中包括各腿目标面、共同离地时长、向目标推进量、落地时差和支撑腿减载时长。正常速度视频叠加显示计划腿对与各脚实测接触状态。批量评测将同一起点的三足与对角步态耗时写入同一行，`speedup` 等于三足耗时除以对角步态耗时。
 
-### 平滑登阶与实测对比
+### Go2 实测步态与 A2 重定向
 
-对角步态沿楼梯建立一条连续的机身高度参考线，在入梯、出梯处用约一个机身长度平滑改变坡度。机身在摆腿过程中继续向前移动，两组支撑对角线交替时优先通过侧移调整重心。在 45° 楼梯上，名义机身仰角为 32°，实际姿态由动力学控制器跟踪。抬脚越棱时推迟水平前摆，在摆腿最高点保留前向速度，平踏面上的空摆高度为 3 cm。
+对角步态的摆腿形状取自 EN3D-Lab 的 Unitree Go2 普通楼梯实测。对四秒记录中的完整低载摆动，按估计的足端终点升高分成两组，分别拟合向上跨级、同级挪步的前进和抬升曲线。每次起摆时，将归一化曲线映射到 A2 当前起点、计划落足点和所需高度。运行仿真只需仓库里的曲线系数。[数据来源、拟合方法和时间戳](GO2_SWING.md)
 
-用同一起点的两个实测回放比较姿态，以下路径对应本次工作树内的归档。
+在 20 × 20 cm 楼梯上，机身名义仰角为 28°。两组对角落点在纵向错开，摆腿期间机身继续前进，缩短四足换撑阶段时也减小侧移幅度。名义摆动、换撑分别为 0.31 s、0.21 s。实际周期和两脚落地时差由物理接触决定，登顶后仍需四足在平台承重并连续停稳两秒。若实测足心距上一级前棱不足 5 cm，且常规足弧的所有候选姿态均失败，规划器尝试在前段摆动短暂向后收脚 4.5 cm，再以同一接触力、运动学和碰撞检查验证原落点。
+
+可用下列命令把 Go2 真机和两版 A2 的实测轨迹按足名、摆动相位对齐。比较使用机身坐标系的前向与垂向位移。两轴共用该次摆动的水平足迹跨度做归一化，得到无量纲的形状误差。Go2 以原始足力估计摆动窗，A2 以几何离地量测，并另报其同级和跨级动作。
 
 ```bash
 case_id=x+0.00_y+0.00_yaw+0
-python -m a2_stairs.smoothness \
-  "results/a2_stairs/trot_acceptance/$case_id" \
-  "results/a2_stairs/smooth_trot/acceptance/$case_id"
+go2_csv=/path/to/Go2_IndoorStairwell00_ascent_4s.csv
+python -m a2_stairs.fit_go2_swing "$go2_csv"
+python -m a2_stairs.go2_compare "$go2_csv" \
+  "results/a2_stairs/smooth_trot/acceptance/$case_id" \
+  "results/a2_stairs/go2_trot/acceptance/$case_id"
 ```
 
-比较窗口从四足都曾在梯级承重开始，到有足首次踏上顶部平台为止；摆动期间沿用该足最近一次承重面。工具按 30 Hz 对齐实测位姿，报告俯仰与横滚角速度、纵向速度波动、沿梯面法向的机身起伏，以及 12 个关节的加速度。小于 −1 cm/s 的纵向速度计入后退时间。角度以世界坐标系为准，向上仰头在原始数据中为负俯仰角。
+在 27 个仿真起点中，新版全部登顶，用时 58.48–60.79 s。标准起点从起步到站稳用了 59.61 s，前一版对角步态为 111.00 s。连续登阶段，机身后退超过 1 cm/s 的时间从 6.81% 降到 0.49%，沿楼梯坡面法向的机身位移跨度（第 95 百分位减第 5 百分位）从 26.7 mm 降到 9.3 mm。更快的步频也提高了 12 个关节的加速度 RMS，按 30 Hz 记录估计，从 15.6 增至 24.4 rad/s²。视频和数据保存于本地 `results/a2_stairs/go2_trot/`。
 
 ## 控制和数据流
 

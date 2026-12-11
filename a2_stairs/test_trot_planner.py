@@ -4,7 +4,7 @@ import unittest
 import mujoco
 import numpy as np
 
-from .model import build_model
+from .model import FOOT_RADIUS, build_model
 from .terrain import StairModel
 from .trot import PAIRS, TrotPlanner
 
@@ -50,7 +50,7 @@ class TrotContactTest(unittest.TestCase):
         feet[0, 2] += .20
         _, after = p._pose(feet, feet, -1)
         np.testing.assert_allclose(after, rpy)
-        self.assertAlmostEqual(np.rad2deg(-rpy[1]), 32.)
+        self.assertAlmostEqual(np.rad2deg(-rpy[1]), 28.)
         self.assertEqual(p._terrain_profile(-1.)[1], 0.)
         self.assertEqual(p._terrain_profile(2.)[1], 0.)
 
@@ -74,6 +74,33 @@ class TrotContactTest(unittest.TestCase):
         samples = [planner._path(u, goals)[0][left] for u in np.linspace(0., 1., 121)]
         edge = min(samples, key=lambda point: abs(point[0]))
         self.assertGreater(edge[2] - .032 - .20, .015)
+
+    def test_slipped_approach_foot_can_clear_first_nosing(self):
+        # Snapshot immediately before the first stair lift, with 17 mm from
+        # the 32 mm-radius front-left foot center to the leading tread edge.
+        p = self.p
+        p.phase_id = 12
+        p.station = -1
+        p.base = np.array([-.21476474, .00100080, .38572053])
+        p.rpy = np.array([0., -.10983953, 0.])
+        feet = np.array([[-.01746628, .23719387, .03139881],
+                         [-.07296872, -.18426703, .03383908],
+                         [-.32733830, .18502307, .03176707],
+                         [-.37341740, -.18010540, .03098697]])
+        p._begin(7.2, feet)
+        self.assertGreater(p.nosing_retraction[0], 0.)
+        np.testing.assert_array_equal(p.nosing_retraction[1:], 0.)
+        for t, expected in ((0., feet), (1., p.goals)):
+            pos, vel, acc = p._path(t)
+            np.testing.assert_allclose(pos, expected, atol=1.e-12)
+            np.testing.assert_allclose(vel, 0., atol=1.e-12)
+            np.testing.assert_allclose(acc, 0., atol=1.e-12)
+        tread = self.stairs.surfaces[1]
+        for t in np.linspace(0., .5, 81):
+            x, _, z = p._path(t)[0][0]
+            dx = max(0., tread.xmin - x)
+            dz = max(0., z - tread.z, tread.z - tread.thickness - z)
+            self.assertGreater(np.hypot(dx, dz), FOOT_RADIUS)
 
     def test_single_touchdown_stays_in_same_pair(self):
         p = self.p
