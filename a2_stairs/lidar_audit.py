@@ -43,7 +43,8 @@ def audit(folder):
     if scene['steps'] != final['steps'] or not final['landing_seen']:
         raise ValueError('Incomplete flight')
     cfg = scene['physical_scene']
-    errors = [[s['xmin']-(cfg['origin']+i*cfg['run_m']), s['z']-(i+1)*cfg['rise']]
+    heights = np.cumsum(np.broadcast_to(cfg['rise'], (scene['steps'],)))
+    errors = [[s['xmin']-(cfg['origin']+i*cfg['run_m']), s['z']-heights[i]]
               for i, s in enumerate(final['surfaces'][1:-1])]
     x_mm, z_mm = np.max(np.abs(errors), axis=0)*1000
     return dict(trial=folder.name, map_events=len(maps), initial_steps=maps[0]['steps'],

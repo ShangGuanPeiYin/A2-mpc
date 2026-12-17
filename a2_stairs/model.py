@@ -17,6 +17,18 @@ SUPPORT_MIN_N = 14.
 MAX_WEIGHT_SHARE = .90
 
 
+def tread_heights(steps, rise):
+    """Top elevations from one uniform rise or a rise per tread, in metres."""
+    values = np.asarray(rise, dtype=float)
+    if values.ndim > 0 and values.shape != (steps,):
+        raise ValueError(f'Expected {steps} riser heights, got shape {values.shape}')
+    if not np.isfinite(values).all() or np.any(values <= 0):
+        raise ValueError('Riser heights must be finite and positive')
+    if values.ndim == 0:
+        return np.arange(1, steps+1)*float(values)
+    return np.cumsum(values)
+
+
 def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None,
                 rise=.20, run_m=.20, origin=0., robot_only=False):
     """Build the torque plant, or a planning scene from provider surface boxes.
@@ -63,14 +75,15 @@ def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None,
         if steps or surfaces is not None:
             raise ValueError("Robot-only dynamics needs steps=0 and no surfaces")
     elif surfaces is None:
+        heights = tread_heights(steps, rise)
         run = run_m * steps
         terrain("ground", (origin + run / 2, 0, -.05), (2 + run / 2, 2, .05), ".30 .34 .37 1")
         for i in range(1, steps + 1):
             color = ".32 .58 .74 1" if i % 2 else ".44 .67 .80 1"
-            terrain(f"tread_{i:02}", (origin + (i - .5) * run_m, 0, i * rise - .005),
+            terrain(f"tread_{i:02}", (origin + (i - .5) * run_m, 0, heights[i-1] - .005),
                     (run_m / 2, .4, .005), color)
         if steps:
-            terrain("top_landing", (origin + run + 1, 0, rise*steps - .005), (1., .4, .005), ".36 .67 .43 1")
+            terrain("top_landing", (origin + run + 1, 0, heights[-1] - .005), (1., .4, .005), ".36 .67 .43 1")
     else:
         if len(surfaces) not in (steps + 1, steps + 2):
             raise ValueError("Expected approach, one surface per step and optional landing")

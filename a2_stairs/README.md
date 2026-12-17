@@ -2,7 +2,7 @@
 
 A2 从底部平地起步，登上 20 级独立薄踏板，在 4 m 高的顶部平台停稳。每级升高与进深均为 20 cm，板宽 80 cm、厚 1 cm，平台长 2 m。当前分支默认运行 V3。模拟 LiDAR 提供点云，规划器在线识别踏面并延长轨迹，MPC 和全身控制器执行运动。仿真仍提供机身与关节状态、足端载荷。
 
-[延迟模型、补偿和实测结果](LATENCY.md) · [点云方案、回放和验收](LIDAR.md) · [原 V3 真值地图基线](V3.md)
+[不等高楼梯测试与复现](IRREGULAR.md) · [延迟模型、补偿和实测结果](LATENCY.md) · [点云方案、回放和验收](LIDAR.md) · [原 V3 真值地图基线](V3.md)
 
 在已有环境中用 `python -m a2_stairs.run --controller v3 --terrain lidar --target-speed .30` 运行快速方案。V3 点云模式默认使用 `reference`，包含指令延迟、电机一阶响应、反馈延迟、地图延迟和补偿。`--no-delay-compensation` 保留全部延迟并关闭补偿。`--delay-profile manual` 可复现理想执行器基线。显式指定 `--terrain scene` 可复测原真值基线。下文的 V2 回归保留原场景读取方式。
 

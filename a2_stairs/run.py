@@ -14,7 +14,7 @@ from .control import WholeBodyController
 from .evaluation import Evaluator
 from .metrics import MotionTrace
 from .lidar import LidarSession, ScanConfig
-from .model import CONTROL_MU, FRICTION, LEGS, build_model, initialize
+from .model import CONTROL_MU, FRICTION, LEGS, build_model, initialize, tread_heights
 from .motor import MotorResponse
 from .latency import Feedback, Timing, TorquePreview, foot_loads
 from .mpc import ForceMPC, PreviewMPC
@@ -43,6 +43,8 @@ def simulate(args):
     timing = Timing.resolve(args, PLANT_DT, scanning)
     if args.control_mu is None:
         args.control_mu = .32 if v3 else CONTROL_MU
+    if not np.isscalar(args.scene_rise) and not scanning:
+        raise ValueError("Variable physical rises require LiDAR")
     scene = dict(rise=args.scene_rise, run_m=args.scene_run, origin=args.scene_origin)
     model = build_model(steps=args.steps, dt=PLANT_DT, **scene)
     motor = MotorResponse(model.nu, model.opt.timestep, timing.delay_ms, timing.tau_ms)
@@ -275,7 +277,13 @@ def main():
     parser.add_argument('--bias-step', type=int, default=2)
     parser.add_argument('--refine-height', action='store_true', help="Use touchdown to refine tread heights")
     parser.add_argument('--scene-origin', type=float, default=0.)
-    parser.add_argument('--scene-rise', type=float, default=.20)
+    heights = parser.add_mutually_exclusive_group()
+    heights.add_argument('--scene-rise', type=float, default=.20)
+    heights.add_argument('--scene-rises', type=float, nargs='+', metavar='M',
+                         help='One positive physical rise per tread, in metres, bottom to top')
+    heights.add_argument('--scene-rise-range', type=float, nargs=2, metavar=('MIN', 'MAX'),
+                         help='Sample independent uniform physical rises in metres')
+    parser.add_argument('--scene-seed', type=int, default=None, help='Terrain RNG seed (default 0)')
     parser.add_argument('--scene-run', type=float, default=.20)
     args = parser.parse_args()
     check_motor_options(parser, args)
@@ -286,10 +294,24 @@ def main():
             parser.error('Use --controller v3 for LiDAR without map bias or touchdown refinement')
         if args.out is None:
             args.out = Path('results/a2_stairs/lidar/standard')
+    if args.scene_rises is not None:
+        args.scene_rise = args.scene_rises
+    if args.scene_rise_range is not None:
+        lo, hi = args.scene_rise_range
+        if not (0 < lo < hi and np.isfinite(hi)) or (args.scene_seed is not None and args.scene_seed < 0):
+            parser.error('Expected 0 < MIN < MAX, finite bounds and a nonnegative scene seed')
+        rng = np.random.default_rng(args.scene_seed or 0)
+        args.scene_rise = rng.uniform(lo, hi, args.steps).tolist()
+    elif args.scene_seed is not None:
+        parser.error('--scene-seed requires --scene-rise-range')
     if (args.scene_rise, args.scene_run, args.scene_origin) != (.2, .2, 0.) and args.terrain != 'lidar':
         parser.error('Custom physical scenes require --terrain lidar')
-    if not np.isfinite([args.scene_rise, args.scene_run, args.scene_origin]).all() or min(args.scene_rise, args.scene_run) <= 0:
-        parser.error('Expected finite scene parameters with positive rise and run')
+    try:
+        tread_heights(args.steps, args.scene_rise)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not np.isfinite([args.scene_run, args.scene_origin]).all() or args.scene_run <= 0:
+        parser.error('Expected finite scene parameters with positive run')
     if args.out is None:
         args.out = Path('results/a2_stairs/v3/standard' if args.controller == 'v3' else 'results/a2_stairs/standard')
     if not np.all(np.isfinite([args.shift_time, args.swing_time])) or min(args.shift_time, args.swing_time) <= 0:
