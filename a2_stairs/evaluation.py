@@ -98,7 +98,10 @@ class Evaluator:
         self.edge_y = data.geom_xpos[treads, 1]
         self.half_width = model.geom_size[treads, 1]
         self.prev_pos = data.geom_xpos[self.feet].copy()
-        self.prev_swing = None
+        self.prev_swings = ()
+        self.shanks = np.concatenate(self.calf_geoms)
+        self.plates = np.asarray(self.surfaces[1:])
+        self.all_shank_gap = None
         self.prev_id = np.full(4, -1)
         self.support_ids = np.full(4, -1)
         self.support_force = np.zeros(4)
@@ -109,6 +112,11 @@ class Evaluator:
         self.short_support_duration = 0.
         self.short_support_streak = 0.
         self.longest_short_support = 0.
+        self.low_support_duration = self.low_support_streak = 0.
+        self.longest_low_support = self.shift_low_support = 0.
+        self.max_torque_jump = 0.
+        self.previous_torque = None
+        self.min_loaded_edge = None
         self.point_jac = np.zeros((3, model.nv))
         self.support_start = self.prev_pos.copy()
         self.peak_slip = 0.
@@ -191,7 +199,7 @@ class Evaluator:
     def _clearance(self, data, leg, pos, sample):
         previous = self.prev_pos[leg]
         current = pos[leg]
-        if self.prev_swing == leg and current[0] > previous[0]:
+        if leg in self.prev_swings and current[0] > previous[0]:
             crossed = np.flatnonzero((self.front_edges > previous[0]) &
                                      (self.front_edges <= current[0]))
             for i in crossed:
@@ -217,7 +225,21 @@ class Evaluator:
                 if self.min_shank_clearance is None or gap < self.min_shank_clearance:
                     self.min_shank_clearance = gap
 
-    def update(self, data, *, swing_leg=None, targets=None, phase="", solver_status="", zero_command=False,
+    def _sample_shanks(self, data):
+        # AABB distance lower bound prunes pairs before exact OBB distances.
+        g, b = self.shanks, self.plates
+        R = data.geom_xmat[g].reshape(-1, 3, 3)
+        half = self.model.geom_size
+        extent = (abs(R) @ half[g, :, None])[:, :, 0]
+        gap = abs(data.geom_xpos[g, None] - data.geom_xpos[b]) - extent[:, None] - half[b]
+        lo = np.linalg.norm(np.maximum(gap, 0.), axis=2)
+        i, j = np.nonzero(lo <= (self.all_shank_gap or lo.min()+.01))
+        if i.size:
+            distance = box_clearance(data.geom_xpos[g[i]], R[i], half[g[i]],
+                                     data.geom_xpos[b[j]], half[b[j]])
+            self.all_shank_gap = min(float(distance.min()), self.all_shank_gap if self.all_shank_gap is not None else np.inf)
+
+    def update(self, data, *, swing_legs=None, swing_leg=None, targets=None, phase="", solver_status="", zero_command=False,
                planned_leg=None, target_surface=None):
         """Return a physical failure immediately. Success requires four loaded feet."""
         self.last_planned_leg = LEGS[planned_leg] if planned_leg is not None and planned_leg >= 0 else None
@@ -238,13 +260,32 @@ class Evaluator:
             self.longest_short_support = max(self.longest_short_support, self.short_support_streak)
         else:
             self.short_support_streak = 0.
+        if np.count_nonzero(self.support_ids >= 0) < 3:
+            self.low_support_duration += dt
+            self.low_support_streak += dt
+            if phase == 'shift':
+                self.shift_low_support += dt
+            self.longest_low_support = max(self.longest_low_support, self.low_support_streak)
+        else:
+            self.low_support_streak = 0.
+        if self.previous_torque is not None:
+            self.max_torque_jump = max(self.max_torque_jump, float(abs(data.ctrl-self.previous_torque).max()))
+        self.previous_torque = data.ctrl.copy()
         self.last_time = t
         sample = t + 1.e-9 >= self.next_sample
-        if swing_leg is not None and 0 <= swing_leg < 4:
-            self._clearance(data, swing_leg, pos, sample)
+        if swing_legs is not None and sample:
+            self._sample_shanks(data)
+        swings = tuple(swing_legs) if swing_legs is not None else (() if swing_leg is None else (swing_leg,))
+        for leg in swings:
+            self._clearance(data, leg, pos, sample)
         for leg, surface in enumerate(self.support_ids):
             if surface < 0:
                 continue
+            if surface > 0:
+                geom = self.surfaces[surface]
+                gap = float(min(self.model.geom_size[geom, :2] - abs(data.geom_xpos[geom, :2] - pos[leg, :2])))
+                if self.min_loaded_edge is None or gap < self.min_loaded_edge:
+                    self.min_loaded_edge = gap
             if self.prev_id[leg] != surface:
                 self.support_start[leg] = pos[leg]
                 geom = self.surfaces[surface]
@@ -282,12 +323,12 @@ class Evaluator:
                 self.samples.append(data.qpos.copy())
         self.prev_id[:] = self.support_ids
         self.prev_pos[:] = pos
-        self.prev_swing = swing_leg
+        self.prev_swings = swings
         if self.last_failure is None and not np.isfinite(data.qpos).all():
             self.last_failure = "nonfinite robot state"
         return self.last_failure
 
-    def finish(self, data, reason=None):
+    def finish(self, data, reason=None, extra=None):
         self._csv_file.close()
         self._events_file.close()
         success = bool(self.success and not reason and not self.last_failure)
@@ -302,7 +343,14 @@ class Evaluator:
                       swing_fraction_under_three_loaded_feet=self.short_support_duration / max(1e-12, self.swing_duration),
                       longest_swing_under_three_loaded_feet_s=self.longest_short_support,
                       cumulative_contact_slide_m=dict(zip(LEGS, self.cumulative_slide.tolist())),
+                      under_three_s=self.low_support_duration,
+                      shift_under_three_s=self.shift_low_support,
+                      longest_under_three_s=self.longest_low_support,
+                      peak_torque_change_Nm=self.max_torque_jump,
+                      min_loaded_edge_m=self.min_loaded_edge,
                       peak_joint_torque_Nm=self.peak_torque, saturated_sample_fraction=self.saturation_steps / max(1, self.total_steps))
+        if extra is not None:
+            result.update(extra, sampled_min_all_shank_to_plate_m=self.all_shank_gap)
         result = {k: v.item() if isinstance(v, np.generic) else v for k, v in result.items()}
         if self.save_replay:
             if not self.times or data.time > self.times[-1]:

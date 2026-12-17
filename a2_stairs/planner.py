@@ -32,6 +32,9 @@ class Reference:
     stage: str
     leg: int
     target_id: int
+    loading: np.ndarray
+    base_acc: np.ndarray
+    preview_loading: np.ndarray
 
 
 def blend(u):
@@ -70,8 +73,8 @@ def leg_angles(base, rot, feet):
 class Planner:
     """Plans one landing at a time; all stance anchors use world-frame sphere centers."""
 
-    shift_time = .66
-    swing_time = .78
+    shift_time = .70
+    swing_time = .74
 
     def __init__(self, stair_model, initial_feet, initial_base_pos, *, model=None):
         self.stairs = stair_model
@@ -92,6 +95,15 @@ class Planner:
         self.touch_since = None
         self.complete = False
         self.steps_taken = 0
+        self.landed = -1
+        self.ready_since = None
+        self.lost_since = None
+        self.last_update = 0.
+        self.set_geometry(stair_model, model)
+
+    def set_geometry(self, stair_model, model):
+        """Replace the planning scene without restarting the transfer."""
+        self.stairs = stair_model
         self.check_model = copy.copy(model) if model is not None else None
         if self.check_model is not None:
             self.check_data = mujoco.MjData(self.check_model)
@@ -272,28 +284,59 @@ class Planner:
         else:
             self.base_to, self.rpy_to = self._pose(self.feet,end,self.leg)
         self.start = t
+        self.ready_since = None
 
-    def update(self, time, feet, base_pos, support_ids):
+    def update(self, time, feet, base_pos, support_ids, support_force=None):
         feet = np.asarray(feet)
         contacts = np.asarray(support_ids)
+        # During release the other three feet must remain loaded. Outside
+        # transfer, suspend the phase clock on unexpected loss of support.
+        elapsed = time-self.last_update
+        self.last_update = time
+        recovering = False
+        if support_force is not None and self.phase in ('shift', 'swing'):
+            other = np.arange(4) != self.leg
+            loaded = (contacts == self.surface_ids) & (support_force >= 6.)
+            ready = np.all(loaded[other]) and support_force[self.leg] < 5.
+            if ready:
+                if self.ready_since is None:
+                    self.ready_since = time
+            else:
+                self.ready_since = None
+            available = contacts == self.surface_ids
+            if self.phase == 'swing':
+                available[self.leg] = False
+            if np.count_nonzero(available) < 3:
+                if self.lost_since is None:
+                    self.lost_since = time
+                if time-self.lost_since > .20:
+                    raise RuntimeError('support recovery timeout')
+                self.touch_since = None
+                recovering = True
+                self.start += elapsed
+            else:
+                self.lost_since = None
         dt = time-self.start
         if self.phase == 'settle' and dt >= .5 and np.all(contacts == 0):
             self._choose(time, feet)
         elif self.phase == 'settle' and dt > 3.:
             raise RuntimeError('could not establish four initial ground contacts')
         elif self.phase == 'shift' and dt >= self.shift_time:
-            if np.all(contacts[np.arange(4) != self.leg] == self.surface_ids[np.arange(4) != self.leg]):
+            other = np.arange(4) != self.leg
+            stable = support_force is None or (self.ready_since is not None and time-self.ready_since >= .012)
+            if stable and np.all(contacts[other] == self.surface_ids[other]):
                 self.phase = 'swing'
                 self.start = time
                 self.touch_since = None
             elif dt > self.shift_time+1.:
                 raise RuntimeError(f'support unavailable before lifting leg {self.leg}: {contacts}')
-        elif self.phase == 'swing' and dt > self.swing_time*.75:
+        elif self.phase == 'swing' and not recovering and dt > self.swing_time*.75:
             if contacts[self.leg] == self.target_id and np.linalg.norm(feet[self.leg,:2]-self.target[:2]) < .035:
                 if self.touch_since is None:
                     self.touch_since = time
                 elif time-self.touch_since >= .025:
                     self.surface_ids[self.leg] = self.target_id
+                    self.landed = self.leg
                     self.steps_taken += 1
                     self._choose(time, feet)
             else:
@@ -301,7 +344,7 @@ class Planner:
             if self.phase == 'swing' and dt > self.swing_time+.65:
                 raise RuntimeError(f'landing timeout on leg {self.leg}, target {self.target_id}, contacts {contacts}')
         dt = time-self.start
-        s, rate, _ = blend(dt / self.shift_time)
+        s, rate, accel = blend(dt / self.shift_time)
         self.base = self.base_from + s*(self.base_to-self.base_from)
         self.rpy = self.rpy_from + s*(self.rpy_to-self.rpy_from)
         base_vel = (self.base_to-self.base_from)*rate/self.shift_time
@@ -309,6 +352,15 @@ class Planner:
             self.base = self.base_to.copy()
             self.rpy = self.rpy_to.copy()
             base_vel[:] = 0.
+        loading = np.ones(4)
+        base_acc = (self.base_to-self.base_from)*accel/self.shift_time**2
+        if self.phase == 'swing':
+            base_acc[:] = 0.
+        else:
+            if self.landed >= 0:
+                loading[self.landed] = .01+.99*blend(dt/.16)[0]
+            if self.phase == 'shift':
+                loading[self.leg] = min(loading[self.leg],max(.003,blend((self.shift_time-dt)/.18)[0]))
         targets = self.feet.copy()
         vel = np.zeros((4,3))
         acc = np.zeros((4,3))
@@ -318,15 +370,28 @@ class Planner:
             targets[self.leg], vel[self.leg], acc[self.leg] = self._swing(dt)
             if dt > self.swing_time:
                 targets[self.leg,2] -= min(.035, .09*(dt-self.swing_time))
+        if recovering:
+            base_vel[:] = base_acc[:] = 0.
+            vel[:] = acc[:] = 0.
+            missing = stance & (contacts != self.surface_ids)
+            targets[missing,2] -= min(.015, .1*(time-self.lost_since))
+            loading[missing] = .05
         pf = np.tile(targets,(4,1,1))
         ps = np.tile(stance,(4,1))
+        loads = np.ones((4,4))
+        loads[0] = loading
         if self.phase in ('swing','shift'):
             for idx in range(1,4):
                 future = dt + .08*idx - (self.shift_time if self.phase=='shift' else 0.)
-                if future > 0:
+                if self.phase == 'shift' and self.landed >= 0:
+                    loads[idx,self.landed] = .01+.99*blend((dt+.08*idx)/.16)[0]
+                if future <= 0:
+                    loads[idx,self.leg] = min(loads[idx,self.leg], max(.003,blend(-future/.18)[0]))
+                else:
+                    loads[idx,self.leg] = .01+.99*blend((future-self.swing_time)/.16)[0]
                     ps[idx,self.leg] = future >= self.swing_time
                     pf[idx,self.leg] = self.target if ps[idx,self.leg] else self._swing(future)[0]
         self.complete = (self.phase=='stand' and dt >= self.shift_time+2. and
                          np.all(contacts == self.stairs.steps+1))
         return Reference(self.base.copy(), rotation(self.rpy), base_vel, targets, vel, acc,
-                         stance, pf, ps, self.complete, self.phase, self.leg, self.target_id)
+                         stance, pf, ps, self.complete, self.phase, self.leg, self.target_id, loading, base_acc, loads)

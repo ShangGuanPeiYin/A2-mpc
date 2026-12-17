@@ -1,8 +1,17 @@
-"""Acceleration-level whole-body tracking and constrained reaction-force correction."""
+"""Whole-body inverse dynamics with contact, friction and torque constraints."""
+
 import mujoco
 import numpy as np
+import quadprog
 
-from .model import ASSETS, FOOT_RADIUS, FRICTION, LEGS
+from .model import (
+    ASSETS,
+    CONTROL_MU,
+    FOOT_RADIUS,
+    LEGS,
+    MAX_WEIGHT_SHARE,
+    SUPPORT_MIN_N,
+)
 
 try:
     import pinocchio as pin
@@ -11,13 +20,16 @@ except ImportError:
 
 
 class WholeBodyController:
-    """WBIC-style inverse dynamics for six floating and twelve actuated coordinates.
+    """QP inverse dynamics for six floating and twelve actuated coordinates.
 
-    Kinematic tasks supply a generalized acceleration. Floating-base equilibrium
-    corrects the MPC force feed-forward; only the actuated rows become torques.
+    Body and foot acceleration tasks are soft so that force limits can take
+    priority. Floating-base equilibrium is exact. The remaining rows eliminate
+    the 12 torque variables without requiring post-solve clipping.
     Inputs use world coordinates, R_WB and foot sphere centers.
     """
-    def __init__(self, model, dynamics="auto"):
+
+    def __init__(self, model, dynamics="auto", *, mu=CONTROL_MU):
+        self.mu = mu
         self.model = model
         self.pin_model = None
         if dynamics not in ("auto", "mujoco", "pinocchio"):
@@ -29,9 +41,9 @@ class WholeBodyController:
             self.pin_model = pin.buildModelFromUrdf(str(ASSETS / "a2.urdf"), pin.JointModelFreeFlyer())
             self.pin_data = self.pin_model.createData()
             joint_names = [model.actuator(i).name for i in range(model.nu)]
-            self.pin_joints = np.asarray([
-                self.pin_model.joints[self.pin_model.getJointId(j)].idx_v for j in joint_names
-            ])
+            self.pin_joints = np.asarray(
+                [self.pin_model.joints[self.pin_model.getJointId(j)].idx_v for j in joint_names]
+            )
         self.sites = [model.site(f"{leg}_foot").id for leg in LEGS]
         self.bodies = model.site_bodyid[self.sites]
         self.base = model.body("base_link").id
@@ -43,8 +55,11 @@ class WholeBodyController:
         self.limit = model.actuator_ctrlrange[:, 1].copy()
         self.last_forces = np.zeros((4, 3))
         self.last_raw_tau = np.zeros(12)
-        self.max_saturation = 0.
-        self.force_residual = 0.
+        self.max_saturation = 0.0
+        self.force_residual = 0.0
+        self.anchors = np.zeros((4, 2))
+        self.supporting = np.zeros(4, bool)
+        self.anchor_gain = 900.0
 
     def _inverse_dynamics(self, data, qdd, rot):
         if self.pin_model is None:
@@ -67,76 +82,123 @@ class WholeBodyController:
         out = np.r_[rot @ tau[:3], tau[3:6], tau[self.pin_joints]]
         return out + self.model.dof_armature * qdd - data.qfrc_passive
 
-    def _correct_forces(self, jac, wrench, nominal):
-        # Ridge least squares balances floating-base equilibrium against the MPC
-        # solution. Resolve after any active force bounds so the other feet can
-        # absorb the unserved wrench. Weights normalize torque to a 0.32 m lever.
-        a = jac[:, :6].T.copy()
-        a[3:] /= .32
-        target = wrench.copy()
-        target[3:] /= .32
-        x = nominal.flatten().copy()
-        free = np.ones(x.size, dtype=bool)
-        for _ in range(4):
-            af = a[:, free]
-            if not af.size:
-                break
-            normal = af @ af.T
-            normal.flat[::7] += .02
-            x[free] += af.T @ np.linalg.solve(normal, target - a @ x)
-            f = x.reshape(-1, 3)
-            unclipped = x.copy()
-            f[:, 2] = np.clip(f[:, 2], 0., self.normal_max)
-            # Circular Coulomb cone in the horizontal tread plane.
-            tangential = np.linalg.norm(f[:, :2], axis=1)
-            f[:, :2] *= np.minimum(1., FRICTION * f[:, 2] / np.maximum(1e-10, tangential))[:, None]
-            limited = abs(unclipped - x) > 1e-8
-            if not limited.any():
-                break
-            free &= ~limited
-        self.force_residual = float(np.linalg.norm(a @ x - target))
-        return x.reshape(-1, 3)
-
-    def compute(self, data, foot_refs, foot_vel, foot_acc, base_pos, base_rot,
-                base_vel, stance, contact_forces):
+    def compute(
+        self,
+        data,
+        foot_refs,
+        foot_vel,
+        foot_acc,
+        base_pos,
+        base_rot,
+        base_vel,
+        stance,
+        contact_forces,
+        *,
+        loading=None,
+        base_acc=None,
+    ):
+        """Solve for generalized acceleration and stance forces, eliminating torque."""
         model = self.model
-        stance = np.asarray(stance, dtype=bool)
         rot = data.xmat[self.base].reshape(3, 3)
-        base_vel = np.asarray(base_vel)
-        qdd = np.zeros(model.nv)
-        qdd[:3] = 180. * (base_pos - data.qpos[:3]) + 28. * (base_vel[:3] - data.qvel[:3])
-        # Free-joint angular velocity/acceleration are expressed in the body frame.
-        rot_err = rot.T @ base_rot
-        delta = .5 * (rot_err - rot_err.T)
-        omega = rot.T @ base_vel[3:] if base_vel.size == 6 else np.zeros(3)
-        qdd[3:6] = 210. * delta[[2, 0, 1], [1, 2, 0]] + 28. * (omega - data.qvel[3:6])
-
+        stance = np.asarray(stance, bool)
+        legs = np.flatnonzero(stance)
+        count = len(legs)
+        weight = np.ones(count) if loading is None else loading[legs]
+        n = model.nv + count * 3
+        task = np.zeros((18, n))
+        task[:6, :6] = np.eye(6)
+        desired = np.zeros(18)
+        desired[:3] = 180.0 * (base_pos - data.qpos[:3]) + 28.0 * (base_vel[:3] - data.qvel[:3])
+        if base_acc is not None:
+            desired[:3] += base_acc[:3]
+        err = rot.T @ base_rot
+        delta = 0.5 * (err - err.T)
+        omega = rot.T @ base_vel[3:] if len(base_vel) == 6 else np.zeros(3)
+        desired[3:6] = 210.0 * delta[[2, 0, 1], [1, 2, 0]] + 28.0 * (omega - data.qvel[3:6])
+        dynamic = base_acc is not None and len(base_acc) == 6
+        if dynamic:
+            desired[3:6] += rot.T @ base_acc[3:]
+        costs = np.ones(18)
+        costs[3:6] = 0.38
+        if dynamic:
+            costs[:3] = [.48, .48, 1.]
+            costs[3:6] = .22
         for i, (site, body) in enumerate(zip(self.sites, self.bodies)):
-            jac = self.jac[i]
             pos = data.site_xpos[site]
+            jac = self.jac[i]
             mujoco.mj_jacSite(model, data, jac, None, site)
             mujoco.mj_jacDot(model, data, self.jacdot, None, pos, body)
-            # Use actual ground force application point, not the foot center.
             contact = pos.copy()
             contact[2] -= FOOT_RADIUS
             mujoco.mj_jac(model, data, self.contact_jac[i], None, contact, body)
-            kp, kd = (360., 32.) if stance[i] else (680., 44.)
-            desired = foot_acc[i] + kp * (foot_refs[i] - pos) + kd * (foot_vel[i] - jac @ data.qvel)
-            desired -= self.jacdot @ data.qvel + jac[:, :6] @ qdd[:6]
-            dofs = slice(6 + 3*i, 9 + 3*i)
-            leg_jac = jac[:, dofs]
-            # Damped inverse remains finite for a nearly straight knee.
-            denom = leg_jac @ leg_jac.T
-            denom.flat[::4] += 1e-5
-            qdd[dofs] = leg_jac.T @ np.linalg.solve(denom, desired)
-
-        required = self._inverse_dynamics(data, qdd, rot)
-        self.last_forces.fill(0.)
-        if stance.any():
-            jac = self.contact_jac[stance].reshape(-1, model.nv)
-            forces = self._correct_forces(jac, required[:6], np.asarray(contact_forces)[stance])
-            self.last_forces[stance] = forces
-            required = required - jac.T @ forces.ravel()
-        self.last_raw_tau[:] = required[6:]
+            sl = slice(6 + 3 * i, 9 + 3 * i)
+            task[sl, :18] = jac
+            kp, kd = (80.0, 12.0) if stance[i] else (680.0, 44.0)
+            if dynamic and not stance[i]:
+                kp, kd = 1800., 78.
+            desired[sl] = (
+                foot_acc[i]
+                + kp * (foot_refs[i] - pos)
+                + kd * (foot_vel[i] - jac @ data.qvel)
+                - self.jacdot @ data.qvel
+            )
+            costs[sl] = 1.0 if stance[i] else 3.0
+        bias = self._inverse_dynamics(data, np.zeros(18), rot)
+        mujoco.mj_fullM(model, self.mass, data.qM)
+        dynamics = np.column_stack((self.mass, -self.contact_jac[legs].reshape(-1, 18).T))
+        torque = dynamics[6:]
+        task *= costs[:, None]
+        H = task.T @ task
+        H.flat[:: n + 1] += 1.0e-7
+        g = task.T @ (desired * costs)
+        reg = np.tile([0.012, 0.012, 0.002], count) ** 2
+        nominal = contact_forces[legs].copy()
+        # Keep the touchdown anchor across other legs' transfers. A positive
+        # drift calls for a positive ground reaction (the actuator applies
+        # the opposite force to the foot). Leave net wrench to the base task.
+        positions = data.site_xpos[self.sites, :2]
+        new = stance & ~self.supporting
+        self.anchors[new] = positions[new]
+        self.supporting[:] = stance
+        if dynamic:
+            reg = np.tile([.032, .032, .018], count)**2
+        else:
+            nominal[:, :2] *= 0.1
+        nominal[:, :2] += self.anchor_gain * (positions[legs] - self.anchors[legs])
+        # Trade off MPC tracking, force slew and torque slew. The latter
+        # includes the bias offset since tau = torque @ x + bias[6:].
+        smooth = 0.007**2
+        H[18:, 18:] += np.diag(reg + smooth)
+        g[18:] += reg * nominal.ravel() + smooth * self.last_forces[legs].ravel()
+        H += 0.012**2 * torque.T @ torque
+        g += 0.012**2 * torque.T @ (self.last_raw_tau - bias[6:])
+        # quadprog uses C.T x >= b. First six rows enforce base dynamics.
+        mu = self.mu
+        cone = np.array([[0, 0, 1], [0, 0, -1], [1, 1, mu], [1, -1, mu], [-1, 1, mu], [-1, -1, mu]])
+        A = np.zeros((30 + 6 * count, n))
+        A[:6] = dynamics[:6]
+        A[6:18] = torque
+        A[18:30] = -torque
+        A[30:, 18:] = np.kron(np.eye(count), cone)
+        b = np.zeros(len(A))
+        b[:6] = -bias[:6]
+        b[6:18] = -self.limit - bias[6:]
+        b[18:30] = -self.limit + bias[6:]
+        if dynamic:
+            b[6:18] = np.maximum(b[6:18], self.last_raw_tau-9.9-bias[6:])
+            b[18:30] = np.maximum(b[18:30], -self.last_raw_tau-9.9+bias[6:])
+        # Level transfers need a little more preload to avoid bouncing the
+        # lightly loaded foot while its diagonal partner is already airborne.
+        floor = 22. if dynamic and np.ptp(foot_refs[:, 2]) < .10 else SUPPORT_MIN_N
+        b[30::6] = floor * weight
+        b[31::6] = -MAX_WEIGHT_SHARE * self.normal_max * weight
+        try:
+            x = quadprog.solve_qp(H, g, A.T, b, meq=6)[0]
+        except ValueError as exc:
+            raise RuntimeError(f"WBC infeasible: {exc}") from exc
+        self.last_forces.fill(0.0)
+        self.last_forces[legs] = x[18:].reshape(-1, 3)
+        self.force_residual = float(np.linalg.norm(dynamics[:6] @ x + bias[:6]))
+        self.last_raw_tau[:] = torque @ x + bias[6:]
         self.max_saturation = float(np.max(abs(self.last_raw_tau) / self.limit))
-        return np.clip(self.last_raw_tau, -self.limit, self.limit)
+        return self.last_raw_tau.copy()
