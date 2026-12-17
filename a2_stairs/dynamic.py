@@ -1,4 +1,4 @@
-"""Continuous stair references. Geometry and timing are planned before rollout."""
+"""Continuous stair references with optional online extension from sensed surfaces."""
 from dataclasses import dataclass
 
 import numpy as np
@@ -84,20 +84,38 @@ class DynamicPlanner(Planner):
         count = max(2, round((origin-.32-self.base[0])/.2))
         yield self.feet.copy(), np.zeros(4, int)
         for i in range(1, count+1):
-            target = np.column_stack((approach, y, np.full(4, RADIUS)))
+            target = np.column_stack((approach, y, np.full(4, stairs.surfaces[0].z+RADIUS)))
             ft = self.feet + (target-self.feet)*(i/count)
             ft[[0, 3], 0] -= .05
             ft[[1, 2], 0] += .05
             if i == count:
                 ft[1, 0] -= .065
             yield ft, np.zeros(4, int)
-        for i in range(1, stairs.steps+4):
+        # A partial flight ends at its last observed tread. There is no
+        # provisional platform or executable landing on an extrapolated riser.
+        for i in range(1, stairs.steps + (4 if stairs.landing_seen else 1)):
             level = np.where(FRONT, i, i-2)
             ids = np.clip(level, 0, top)
-            x = origin + .2*level - .1
+            if stairs.run_m is None:
+                x = origin + .2*level - .1
+            else:
+                x = np.empty(4)
+                for leg, n in enumerate(level):
+                    if n <= 0:
+                        x[leg] = origin + (n-.5)*stairs.run_m
+                    elif n <= stairs.steps:
+                        surface = stairs.surfaces[n]
+                        x[leg] = .5*(surface.xmin+surface.xmax)
+                    else:
+                        x[leg] = stairs.surfaces[top].xmin+(n-top+.5)*stairs.run_m
             x[[0, 3]] -= .033
             x[[1, 2]] += .010
             z = [stairs.surfaces[j].z+RADIUS for j in ids]
+            if stairs.run_m is not None:
+                for leg, sid in enumerate(ids):
+                    s = stairs.surfaces[sid]
+                    if min(x[leg]-s.xmin, s.xmax-x[leg], y[leg]-s.ymin, s.ymax-y[leg]) < .042:
+                        raise RuntimeError('LiDAR: insufficient edge clearance for landing')
             yield np.column_stack((x, y, z)), ids
 
     def _plan(self):
@@ -113,7 +131,8 @@ class DynamicPlanner(Planner):
             speed = min(self.speed, .15 if crawl else .30)
             if not middle:
                 speed = min(speed, .20)
-            period = int(np.ceil(.2/speed/self.dt/4))*4
+            stride_m = self.stairs.run_m if middle and self.stairs.run_m is not None else .2
+            period = int(np.ceil(stride_m/speed/self.dt/4))*4
             duty = np.clip(self.prior['duty'], .58, .65)
             pairs = [(0, 3), (1, 2)]
             if crawl:
@@ -152,7 +171,13 @@ class DynamicPlanner(Planner):
         n = clock + self.nodes[-1] + 2
         zero = np.zeros(6)
         bc = [(1, zero), (2, zero)]
-        body = make_interp_spline(np.array(times)*self.dt, poses, k=5, bc_type=(bc, bc))
+        # At the end of a partial scan preserve the incoming velocity.
+        # Braking to a stop at each frontier would overextend the rear leg.
+        terminal = bc
+        if not self.stairs.landing_seen:
+            rate = (poses[-1]-poses[-2])/((times[-1]-times[-2])*self.dt)
+            terminal = [(1, rate), (2, zero)]
+        body = make_interp_spline(np.array(times)*self.dt, poses, k=5, bc_type=(bc, terminal))
         t = np.clip(np.arange(n), times[0], clock)*self.dt
         self.pose, self.velocity, self.accel = [body(t, nu=j) for j in range(3)]
         self.rotations = Rotation.from_euler('xyz', self.pose[:, 3:]).as_matrix()
@@ -178,6 +203,37 @@ class DynamicPlanner(Planner):
                 self.sid[end:, leg] = tr.ids[leg]
                 self.path[end:, leg] = tr.goal[leg]
                 self._set_arc(tr, leg, self.path[start, leg])
+
+    def extend(self, stairs, model):
+        """Extend the preview at the same clock tick. Keep the airborne arcs intact."""
+        from scipy.interpolate import BPoly
+
+        i = self.index
+        committed = max(self.sid[i].max(), max((tr.ids[k] for k, tr in self.active.items()), default=0))
+        if (stairs.steps < self.stairs.steps or (self.stairs.landing_seen and not stairs.landing_seen)
+                or stairs.surfaces[:committed+1] != self.stairs.surfaces[:committed+1]):
+            raise RuntimeError('LiDAR: extension would change a committed tread')
+        state = [a[i].copy() for a in (self.pose, self.velocity, self.accel)]
+        active = [(leg, tr, self.path[i:tr.end, leg], self.v[i:tr.end, leg], self.a[i:tr.end, leg])
+                  for leg, tr in self.active.items() if i < tr.end]
+        self.set_geometry(stairs, model)
+        self.transfers.clear()
+        self._plan()
+        for leg, tr, pos, vel, acc in active:
+            self.path[i:tr.end, leg] = pos
+            self.v[i:tr.end, leg] = vel
+            self.a[i:tr.end, leg] = acc
+        # Match value, rate and acceleration of the previous body spline and
+        # decay only the difference to zero over the next 300 ms.
+        end = min(i+150, self.stop)
+        arrays = self.pose, self.velocity, self.accel
+        delta = [value-a[i] for value, a in zip(state, arrays)]
+        correction = BPoly.from_derivatives([0., (end-i)*self.dt], [delta, np.zeros((3, 6))])
+        for j, arr in enumerate(arrays):
+            arr[i:end] += correction(np.arange(end-i)*self.dt, nu=j)
+        self.rotations[i:end] = Rotation.from_euler('xyz', self.pose[i:end, 3:]).as_matrix()
+        if self.check_model is not None:
+            self._validate_path(i)
 
     def _valid(self, i):
         return self._clear_configuration(self.pose[i, :3], self.pose[i, 3:], self.path[i])
@@ -352,6 +408,8 @@ class DynamicPlanner(Planner):
         return i
 
     def update(self, time, feet, base_pos, support_ids, support_force=None):
+        if self.index+self.nodes[-1] >= self.stop and not self.stairs.landing_seen:
+            raise RuntimeError('LiDAR: end of observed flight, no confirmed platform')
         force = np.asarray(support_force)
         i = self._advance(feet, np.asarray(support_ids), force)
         indices = i+self.nodes

@@ -48,6 +48,10 @@ def main():
     p.add_argument("--resume", action="store_true", help="Resume interrupted cases with the same code and settings")
     add_controller_options(p)
     args = p.parse_args()
+    if args.terrain is None:
+        args.terrain = 'lidar' if args.controller == 'v3' else 'scene'
+    if args.terrain == "lidar" and args.controller != "v3":
+        p.error("Use --controller v3 with LiDAR")
     if args.jobs < 1 or not 1 <= args.steps <= 20:
         p.error("Expected 1..20 steps and at least one job")
     if not .08 <= args.target_speed <= .30 or not 4 <= args.mpc_horizon <= 60:
@@ -65,6 +69,12 @@ def evaluate(args):
     options = ["--controller", args.controller, "--gait", args.gait,
                "--target-speed", str(args.target_speed), "--mpc-horizon", str(args.mpc_horizon),
                "--gait-reference", str(args.gait_reference.resolve())]
+    if args.terrain == "lidar":
+        options += ["--terrain", "lidar", "--lidar-range", str(args.lidar_range),
+                    "--lidar-noise", str(args.lidar_noise), "--lidar-dropout", str(args.lidar_dropout),
+                    "--lidar-seed", str(args.lidar_seed)]
+    elif args.controller == "v3":
+        options += ["--terrain", "scene"]
     if args.control_mu is not None:
         options.extend(["--control-mu", str(args.control_mu)])
     manifest = args.out / "options.json"

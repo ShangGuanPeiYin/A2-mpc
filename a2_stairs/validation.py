@@ -44,7 +44,7 @@ def run(root, trial):
     name, steps, speed, options = trial
     folder = root / name
     folder.mkdir()
-    cmd = [sys.executable, "-m", "a2_stairs.run", "--controller", "v3", "--steps", str(steps),
+    cmd = [sys.executable, "-m", "a2_stairs.run", "--controller", "v3", "--terrain", "scene", "--steps", str(steps),
            "--target-speed", str(speed), "--out", str(folder), *options]
     env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     with (folder / "run.log").open("w") as log:

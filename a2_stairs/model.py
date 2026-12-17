@@ -17,11 +17,12 @@ SUPPORT_MIN_N = 14.
 MAX_WEIGHT_SHARE = .90
 
 
-def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None):
+def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None,
+                rise=.20, run_m=.20, origin=0., robot_only=False):
     """Build the torque plant, or a planning scene from provider surface boxes.
 
     A supplied surface list is the sole source of collision geometry for the
-    planning scene. The first box is the approach, the last is the landing.
+    planning scene. The approach is required, the landing is optional.
     """
     if int(steps) != steps or steps < 0 or not np.isfinite(dt) or dt <= 0:
         raise ValueError("steps must be nonnegative and dt must be positive")
@@ -58,18 +59,21 @@ def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None):
                       size=" ".join(map(str, halfsize)), rgba=color,
                       friction=f"{FRICTION} .005 .0001")
 
-    if surfaces is None:
-        run = .20 * steps
-        terrain("ground", (run / 2, 0, -.05), (2 + run / 2, 2, .05), ".30 .34 .37 1")
+    if robot_only:
+        if steps or surfaces is not None:
+            raise ValueError("Robot-only dynamics needs steps=0 and no surfaces")
+    elif surfaces is None:
+        run = run_m * steps
+        terrain("ground", (origin + run / 2, 0, -.05), (2 + run / 2, 2, .05), ".30 .34 .37 1")
         for i in range(1, steps + 1):
             color = ".32 .58 .74 1" if i % 2 else ".44 .67 .80 1"
-            terrain(f"tread_{i:02}", ((i - .5) * .2, 0, i * .2 - .005),
-                    (.1, .4, .005), color)
+            terrain(f"tread_{i:02}", (origin + (i - .5) * run_m, 0, i * rise - .005),
+                    (run_m / 2, .4, .005), color)
         if steps:
-            terrain("top_landing", (run + 1, 0, run - .005), (1., .4, .005), ".36 .67 .43 1")
+            terrain("top_landing", (origin + run + 1, 0, rise*steps - .005), (1., .4, .005), ".36 .67 .43 1")
     else:
-        if len(surfaces) != steps + 2:
-            raise ValueError("Expected an approach, one surface per step and a landing")
+        if len(surfaces) not in (steps + 1, steps + 2):
+            raise ValueError("Expected approach, one surface per step and optional landing")
         for i, surface in enumerate(surfaces):
             size = np.array((surface.xmax - surface.xmin, surface.ymax - surface.ymin,
                              surface.thickness))
