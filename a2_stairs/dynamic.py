@@ -166,6 +166,10 @@ class DynamicPlanner(Planner):
             # COM bias normal to the diagonal line of support
             pos[1] -= .010 if rise else 0.
             poses.append(np.r_[pos, 0., pitch, 0.])
+        self._compile(times, poses)
+
+    def _compile(self, times, poses):
+        clock = times[-1]
         self.boundaries = times
         self.stop = clock
         n = clock + self.nodes[-1] + 2
@@ -408,7 +412,7 @@ class DynamicPlanner(Planner):
         return i
 
     def update(self, time, feet, base_pos, support_ids, support_force=None):
-        if self.index+self.nodes[-1] >= self.stop and not self.stairs.landing_seen:
+        if self.index+self.nodes[-1] >= self.stop and not self.stairs.landing_seen and not getattr(self, "braking", False):
             raise RuntimeError('LiDAR: end of observed flight, no confirmed platform')
         force = np.asarray(support_force)
         i = self._advance(feet, np.asarray(support_ids), force)

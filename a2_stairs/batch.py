@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from .run import add_controller_options, check_motor_options
-from .validation import acceptance
+from .validation import acceptance, stable_acceptance
 
 
 def run_case(inputs):
@@ -51,9 +51,11 @@ def main():
     timing = check_motor_options(p, args)
     args.delay_profile = timing.profile
     if args.terrain is None:
-        args.terrain = 'lidar' if args.controller == 'v3' else 'scene'
-    if args.terrain == "lidar" and args.controller != "v3":
-        p.error("Use --controller v3 with LiDAR")
+        args.terrain = 'lidar' if args.controller != 'v2' else 'scene'
+    if args.terrain == "lidar" and args.controller == "v2":
+        p.error("Use --controller v3 or v4 with LiDAR")
+    if args.controller == "v4" and args.terrain != "lidar":
+        p.error("V4 requires LiDAR")
     if args.jobs < 1 or not 1 <= args.steps <= 20:
         p.error("Expected 1..20 steps and at least one job")
     if not .08 <= args.target_speed <= .30 or not 4 <= args.mpc_horizon <= 60:
@@ -105,9 +107,9 @@ def evaluate(args):
     passed = sum(r["success"] for r in results)
     summary = dict(passed=passed, total=len(cases), success_rate=passed / len(cases), cases=results)
     check_speed = args.controller == "v3" and args.steps == 20 and args.target_speed >= .20
-    if check_speed:
+    if check_speed or args.controller == "v4":
         for row in results:
-            row["accepted"] = acceptance(row)
+            row["accepted"] = stable_acceptance(row) if args.controller == "v4" else acceptance(row)
         summary["accepted"] = sum(r["accepted"] for r in results)
     (args.out / "batch.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
     fields = list(dict.fromkeys(k for row in results for k in row))
@@ -116,8 +118,8 @@ def evaluate(args):
         writer.writeheader()
         writer.writerows(results)
     print(f"{passed}/{len(cases)} reached the platform: {args.out / 'batch.csv'}")
-    if check_speed:
-        print(f"{summary['accepted']}/{len(cases)} met the speed and stability limits")
+    if check_speed or args.controller == "v4":
+        print(f"{summary['accepted']}/{len(cases)} met the acceptance limits")
     return 0 if summary.get("accepted", passed) == len(cases) else 1
 
 

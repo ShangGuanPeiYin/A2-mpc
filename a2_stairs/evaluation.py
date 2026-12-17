@@ -273,7 +273,7 @@ class Evaluator:
         self.previous_torque = data.ctrl.copy()
         self.last_time = t
         sample = t + 1.e-9 >= self.next_sample
-        if swing_legs is not None and sample:
+        if swing_legs is not None:
             self._sample_shanks(data)
         swings = tuple(swing_legs) if swing_legs is not None else (() if swing_leg is None else (swing_leg,))
         for leg in swings:
