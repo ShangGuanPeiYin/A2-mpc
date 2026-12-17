@@ -3,6 +3,7 @@
 The simulator terminates at scan(). The mapper below it receives only
 unlabelled XYZ returns and the sensor origin in the gravity-aligned route frame.
 """
+from collections import deque
 from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
@@ -227,7 +228,10 @@ class StairMapper:
 
 
 class LidarSession:
-    def __init__(self, config, out):
+    def __init__(self, config, out, *, map_delay_ms=0.):
+        self.map_delay_s = map_delay_ms/1000
+        self.available = None
+        self.pending = deque()
         self.sensor = SimLidar(config)
         self.mapper = StairMapper()
         self.out = Path(out)
@@ -239,8 +243,10 @@ class LidarSession:
 
     def update(self, model, data):
         t = float(data.time)
+        while self.pending and self.pending[0][0] <= t+1.e-8:
+            _, self.available = self.pending.popleft()
         if t+1.e-8 < self.next_scan:
-            return self.mapper.map
+            return self.available
         self.next_scan += self.sensor.config.period
         start = perf_counter()
         origin, points = self.sensor.scan(model, data)
@@ -250,14 +256,23 @@ class LidarSession:
         current = self.mapper.observe(t, origin, points)
         self.cost_ms.append((perf_counter()-start)*1000)
         if current is not old:
-            self.maps.append(dict(time_s=t, **asdict(current)))
-        return current
+            # Acquire the first map before starting the walk. Online results
+            # have separate scan and release timestamps.
+            ready = t if old is None else t+self.map_delay_s
+            self.maps.append(dict(time_s=t, ready_s=ready, **asdict(current)))
+            if ready <= t:
+                self.available = current
+            else:
+                self.pending.append((ready, current))
+        return self.available
 
     def finish(self):
         (self.out/'lidar_maps.json').write_text(json.dumps(self.maps, indent=2)+'\n')
         scans = {f'xyz_{i}': p for i, p in enumerate(self.clouds)}
         np.savez_compressed(self.out/'lidar_scans.npz', log=self.log, **scans)
-        detected = next((r['time_s'] for r in self.maps if r['landing_seen']), None)
+        detected = next((r['ready_s'] for r in self.maps if r['landing_seen']), None)
+        if self.available is None or not self.available.landing_seen:
+            detected = None
         return dict(lidar_scans=len(self.log), lidar_maps=len(self.maps),
                     initial_treads=self.maps[0]['steps'] if self.maps else 0,
                     observed_treads=len(self.mapper.treads),

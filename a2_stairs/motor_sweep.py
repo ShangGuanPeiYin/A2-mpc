@@ -31,7 +31,10 @@ def summarize(root):
         for case in cases:
             config = json.loads((path/case['case']/'settings.json').read_text())
             fixed = {k: v for k, v in config.items()
-                     if not k.startswith('motor_') and k not in ('dx_m', 'dy_m', 'yaw_deg')}
+                     if not k.startswith('motor_') and k not in ('dx_m', 'dy_m', 'yaw_deg', 'timing')}
+            timing = config.get('timing', {})
+            if timing.get('compensate') or timing.get('feedback_ms') or timing.get('map_ms'):
+                raise ValueError(f'{label}: motor sweep requires motor-only delays')
             if reference is None:
                 reference = fixed
             if (fixed != reference or config['terrain_source'] != 'lidar_xyz' or config['controller'] != 'v3'

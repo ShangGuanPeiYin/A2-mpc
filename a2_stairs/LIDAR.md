@@ -2,7 +2,7 @@
 
 该分支默认在 MuJoCo 里运行 V3 和点云感知。MPC 与 WBC 继续使用离线 PPO 步态统计，运行时无需神经网络。控制器只从模拟雷达获得楼梯几何。机身姿态、位置、速度和关节状态仍来自仿真，足载荷用接触力模拟。
 
-下文基线使用理想力矩执行器。用 `--motor-delay-ms` 和 `--motor-tau-ms` 可加入固定指令延迟和一阶响应。见[六组电机延迟试验与复现说明](MOTOR.md)。
+当前 V3 点云模式默认启用[延迟模型与控制补偿](LATENCY.md)。下文复现旧基线，用 `--delay-profile manual` 指定理想力矩执行器和即时反馈。用 `--motor-delay-ms` 和 `--motor-tau-ms` 可加入固定指令延迟和一阶响应。见[六组电机延迟试验与复现说明](MOTOR.md)。
 
 ## 复现
 
@@ -11,10 +11,10 @@
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 root=results/a2_stairs/lidar
-python -m a2_stairs.run --controller v3 --terrain lidar --target-speed .30 --steps 20 --out "$root/demo"
+python -m a2_stairs.run --controller v3 --terrain lidar --delay-profile manual --target-speed .30 --steps 20 --out "$root/demo"
 python -m a2_stairs.lidar_replay "$root/demo" "$root/demo.mp4"
 python -m a2_stairs.lidar_audit "$root/demo"
-python -m a2_stairs.batch --controller v3 --terrain lidar --target-speed .30 --steps 20 --jobs 6 --out "$root/grid_new"
+python -m a2_stairs.batch --controller v3 --terrain lidar --delay-profile manual --target-speed .30 --steps 20 --jobs 6 --out "$root/grid_new"
 python -m unittest discover -s a2_stairs -t . -p 'test_*.py'
 ```
 
@@ -54,7 +54,7 @@ python -m unittest discover -s a2_stairs -t . -p 'test_*.py'
 - 零偏移起点的噪声种子从 0 到 7 分别试验一次，8 次均通过速度与稳定性验收。
 - 1、4、10 级均登顶。起点沿 +X 移动 8 cm、级高 18 cm、进深 21 cm 的 12 级场景耗时 18.914 s，首帧看到 8 级。
 - 5 mm 噪声、20% 丢点的单次试验也通过验收，中段 0.29789 m/s，最终最大前沿误差增至 7.77 mm。100% 丢点时起步前报感知失败。
-- 单进程复测中，完整命令耗时 34.43 s，含初始化和保存。单帧射线与识别耗时 P95 为 21.3 ms，地图变化后同步重建规划与检查轨迹的耗时中位数 196.9 ms、最大值 311.1 ms。当前仿真会等待计算完成，未模拟这些延迟对运动的影响。
+- 单进程复测中，完整命令耗时 34.43 s，含初始化和保存。单帧射线与识别耗时 P95 为 21.3 ms，地图变化后同步重建规划与检查轨迹的耗时中位数 196.9 ms、最大值 311.1 ms。该基线会等待计算完成。新的延迟试验在仿真时间中延后交付在线地图。
 
 ## 适用范围
 

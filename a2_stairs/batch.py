@@ -48,7 +48,8 @@ def main():
     p.add_argument("--resume", action="store_true", help="Resume interrupted cases with the same code and settings")
     add_controller_options(p)
     args = p.parse_args()
-    check_motor_options(p, args)
+    timing = check_motor_options(p, args)
+    args.delay_profile = timing.profile
     if args.terrain is None:
         args.terrain = 'lidar' if args.controller == 'v3' else 'scene'
     if args.terrain == "lidar" and args.controller != "v3":
@@ -74,10 +75,19 @@ def evaluate(args):
         options += ["--terrain", "lidar", "--lidar-range", str(args.lidar_range),
                     "--lidar-noise", str(args.lidar_noise), "--lidar-dropout", str(args.lidar_dropout),
                     "--lidar-seed", str(args.lidar_seed)]
+        for name in ("delay_profile", "feedback_delay_ms", "map_delay_ms", "estimated_delay_ms",
+                     "estimated_tau_ms"):
+            value = getattr(args, name)
+            if value is not None:
+                options.extend(["--"+name.replace("_", "-"), str(value)])
+        if args.delay_compensation is not None:
+            options.append("--delay-compensation" if args.delay_compensation else "--no-delay-compensation")
     elif args.controller == "v3":
         options += ["--terrain", "scene"]
-    if args.motor_delay_ms or args.motor_tau_ms:
-        options += ["--motor-delay-ms", str(args.motor_delay_ms), "--motor-tau-ms", str(args.motor_tau_ms)]
+    if args.motor_delay_ms is not None:
+        options.extend(["--motor-delay-ms", str(args.motor_delay_ms)])
+    if args.motor_tau_ms is not None:
+        options.extend(["--motor-tau-ms", str(args.motor_tau_ms)])
     if args.control_mu is not None:
         options.extend(["--control-mu", str(args.control_mu)])
     manifest = args.out / "options.json"

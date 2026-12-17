@@ -21,17 +21,17 @@ class MotionTrace:
     def __init__(self):
         self.frames = []
 
-    def append(self, data, ref, ev, wbc_s, tau_cmd):
+    def append(self, data, ref, ev, wbc_s, tau_cmd, tau_wbc):
         self.frames.append((data.time, data.qpos[:7].copy(), data.qvel.copy(), ref.base_pos,
                             ref.base_vel, ref.stance, ref.scheduled_loading, ev.support_force.copy(),
-                            data.actuator_force.copy(), wbc_s, tau_cmd.copy()))
+                            data.actuator_force.copy(), wbc_s, tau_cmd.copy(), tau_wbc.copy()))
 
     def finish(self, out, mpc):
         if not self.frames:
             return {}
-        t, pose, vel, target, cmd, stance, loads, force, tau, wbc, tau_cmd = map(np.asarray, zip(*self.frames))
+        t, pose, vel, target, cmd, stance, loads, force, tau, wbc, tau_cmd, tau_wbc = map(np.asarray, zip(*self.frames))
         np.savez_compressed(out/'motion.npz', time=t, pose=pose, vel=vel, target=target, cmd=cmd,
-                            stance=stance, loads=loads, force=force, tau=tau, tau_cmd=tau_cmd,
+                            stance=stance, loads=loads, force=force, tau=tau, tau_cmd=tau_cmd, tau_wbc=tau_wbc,
                             mpc_s=mpc.times, wbc_s=wbc)
         dt = mpc.model.opt.timestep
         measured = force >= 1.
@@ -41,7 +41,8 @@ class MotionTrace:
         missing = np.any(expected & ~measured, axis=1)
         rpy = Rotation.from_quat(pose[:, [4, 5, 6, 3]]).as_euler('xyz', degrees=True)
         error = tau_cmd - tau
-        result = dict(motor_rmse_Nm=np.sqrt(np.mean(error**2)),
+        result = dict(command_peak_change_Nm=np.max(abs(np.diff(tau_cmd, axis=0)), initial=0.),
+                      motor_rmse_Nm=np.sqrt(np.mean(error**2)),
                       motor_peak_error_Nm=np.max(np.abs(error)),
                       planned_two_s=np.sum(stance.sum(1) == 2)*dt,
                       measured_two_s=np.sum(count == 2)*dt,

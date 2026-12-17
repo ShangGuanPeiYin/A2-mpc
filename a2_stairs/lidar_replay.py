@@ -25,7 +25,7 @@ def render(folder, output, font):
     maps = json.loads((folder/'lidar_maps.json').read_text())
     if not maps:
         raise ValueError('Run has no detected stairs')
-    map_times = [s['time_s'] for s in maps]
+    map_times = [s.get('ready_s', s['time_s']) for s in maps]
     with np.load(folder/'replay.npz') as r:
         # Only the left panel renders the physical scene.
         m = build_model(int(r['steps']), **settings['physical_scene'])
