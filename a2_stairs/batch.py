@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .run import add_controller_options
+from .run import add_controller_options, check_motor_options
 from .validation import acceptance
 
 
@@ -48,6 +48,7 @@ def main():
     p.add_argument("--resume", action="store_true", help="Resume interrupted cases with the same code and settings")
     add_controller_options(p)
     args = p.parse_args()
+    check_motor_options(p, args)
     if args.terrain is None:
         args.terrain = 'lidar' if args.controller == 'v3' else 'scene'
     if args.terrain == "lidar" and args.controller != "v3":
@@ -75,6 +76,8 @@ def evaluate(args):
                     "--lidar-seed", str(args.lidar_seed)]
     elif args.controller == "v3":
         options += ["--terrain", "scene"]
+    if args.motor_delay_ms or args.motor_tau_ms:
+        options += ["--motor-delay-ms", str(args.motor_delay_ms), "--motor-tau-ms", str(args.motor_tau_ms)]
     if args.control_mu is not None:
         options.extend(["--control-mu", str(args.control_mu)])
     manifest = args.out / "options.json"
@@ -82,7 +85,7 @@ def evaluate(args):
     if args.resume and manifest.exists() and json.loads(manifest.read_text()) != settings:
         raise ValueError("Batch settings differ from previous run")
     if args.resume and not manifest.exists() and any(args.out.glob("*/settings.json")):
-        if args.controller != "v2" or args.control_mu is not None:
+        if args.controller != "v2" or args.control_mu is not None or args.motor_delay_ms or args.motor_tau_ms:
             raise ValueError("Cannot mix new controller settings with an unversioned batch")
     manifest.write_text(json.dumps(settings, indent=2)+"\n")
     cases = [(args.out, args.steps, args.resume, options, *pose) for pose in itertools.product(

@@ -15,11 +15,15 @@ from .evaluation import Evaluator
 from .metrics import MotionTrace
 from .lidar import LidarSession, ScanConfig
 from .model import CONTROL_MU, FRICTION, LEGS, build_model, initialize
+from .motor import MotorResponse
 from .mpc import ForceMPC, PreviewMPC
 from .dynamic import DynamicPlanner
 from .gait_reference import DEFAULT_REFERENCE, load_reference
 from .planner import Planner
 from .terrain import StairModel, TouchdownHeightFilter
+
+
+PLANT_DT = .002
 
 
 def foot_loads(model, data, foot_index):
@@ -36,7 +40,8 @@ def foot_loads(model, data, foot_index):
 
 def simulate(args):
     # Retain compatibility with pre-QP experiment scripts passing a Namespace.
-    defaults = dict(terrain=None, lidar_range=2.5, lidar_noise=.002, lidar_dropout=.05,
+    defaults = dict(motor_delay_ms=0., motor_tau_ms=0.,
+                    terrain=None, lidar_range=2.5, lidar_noise=.002, lidar_dropout=.05,
                     lidar_seed=42, scene_rise=.20, scene_run=.20, scene_origin=0.,
                     controller='v2', gait='auto', target_speed=.25, gait_reference=DEFAULT_REFERENCE,
                     mpc_horizon=20, plant_friction=FRICTION, control_mu=None, map_dx=0.,
@@ -50,7 +55,8 @@ def simulate(args):
     if args.control_mu is None:
         args.control_mu = .32 if v3 else CONTROL_MU
     scene = dict(rise=args.scene_rise, run_m=args.scene_run, origin=args.scene_origin)
-    model = build_model(steps=args.steps, dt=.002, **scene)
+    model = build_model(steps=args.steps, dt=PLANT_DT, **scene)
+    motor = MotorResponse(model.nu, model.opt.timestep, args.motor_delay_ms, args.motor_tau_ms)
     data = mujoco.MjData(model)
     base = np.array([-1. + args.dx, args.dy, .43])
     rotation = Rotation.from_euler('z', args.yaw_deg, degrees=True).as_matrix()
@@ -88,6 +94,8 @@ def simulate(args):
     ev = Evaluator(model, data, args.out)
     settings = dict(controller=args.controller, steps=args.steps, dx_m=args.dx, dy_m=args.dy, yaw_deg=args.yaw_deg,
                     timestep_s=model.opt.timestep, mpc_period_s=mpc.period,
+                    motor_delay_ms=args.motor_delay_ms, motor_tau_ms=args.motor_tau_ms,
+                    motor_delay_steps=motor.delay_steps, motor_alpha=motor.alpha,
                     mpc_horizon_s=mpc.horizon*mpc.dt,
                     dynamics="pinocchio" if wbc.pin_model is not None else "mujoco",
                     terrain_source="biased_map" if args.map_dx or args.height_bias else "scene_ground_truth",
@@ -166,7 +174,8 @@ def simulate(args):
             elapsed = time.perf_counter()-begin
             if not np.all(np.isfinite(torque)):
                 raise RuntimeError('non-finite torque')
-            data.ctrl[:] = torque
+            # Model the actuator after the controller, without changing WBC history.
+            data.ctrl[:] = motor.step(torque)
             mujoco.mj_step(model, data)
             # Refresh positions and contact loads at the new time for planning and evaluation.
             mujoco.mj_forward(model, data)
@@ -175,7 +184,7 @@ def simulate(args):
                                 targets=ref.feet, phase=ref.stage, planned_leg=ref.leg, target_surface=ref.target_id,
                                 solver_status=mpc.status, zero_command=ref.done)
             if v3:
-                trace.append(data, ref, ev, elapsed)
+                trace.append(data, ref, ev, elapsed, torque)
             if args.verbose and (last_stage != (ref.stage, ref.leg, ref.target_id)):
                 print(f'{data.time:7.3f} {ref.stage} leg={ref.leg} surface={ref.target_id} '
                       f'base={data.xpos[root].round(3)} supports={ev.support_ids}', flush=True)
@@ -196,12 +205,18 @@ def simulate(args):
         if extension_times:
             extra.update(extension_p50_ms=float(np.median(extension_times)),
                          extension_max_ms=max(extension_times))
+    if v3:
+        extra.update(motor_delay_ms=args.motor_delay_ms, motor_tau_ms=args.motor_tau_ms)
     summary = ev.finish(data, reason=reason, extra=extra)
     print(summary, flush=True)
     return bool(ev.success and reason is None)
 
 
 def add_controller_options(parser):
+    parser.add_argument('--motor-delay-ms', type=float, default=0.,
+                        help='Plant torque command delay in multiples of 2 ms')
+    parser.add_argument('--motor-tau-ms', type=float, default=0.,
+                        help='First-order torque time constant in ms, 0 bypasses filtering')
     parser.add_argument('--terrain', choices=('scene', 'lidar'),
                         help='V3 uses LiDAR by default. Use scene for ground-truth comparisons or V2.')
     parser.add_argument('--lidar-range', type=float, default=2.5)
@@ -214,6 +229,13 @@ def add_controller_options(parser):
     parser.add_argument('--gait-reference', type=Path, default=DEFAULT_REFERENCE)
     parser.add_argument('--mpc-horizon', type=int, default=20)
     parser.add_argument('--control-mu', type=float)
+
+
+def check_motor_options(parser, args):
+    try:
+        MotorResponse.parameters(PLANT_DT, args.motor_delay_ms, args.motor_tau_ms)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 def main():
@@ -238,6 +260,7 @@ def main():
     parser.add_argument('--scene-rise', type=float, default=.20)
     parser.add_argument('--scene-run', type=float, default=.20)
     args = parser.parse_args()
+    check_motor_options(parser, args)
     if args.terrain is None:
         args.terrain = 'lidar' if args.controller == 'v3' else 'scene'
     if args.terrain == 'lidar':
