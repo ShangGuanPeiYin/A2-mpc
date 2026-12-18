@@ -42,7 +42,10 @@ def station(terrain, n, bottom):
 class Down(DynamicPlanner):
     release_force = 6.5
 
-    def __init__(self, terrain, feet, ids, pose, goal, target, horizon):
+    def __init__(self, terrain, feet, ids, pose, goal, target, horizon, *, gait="crawl"):
+        if gait not in ("crawl", "trot"):
+            raise ValueError("Expected crawl or trot")
+        self.diagonal = gait == "trot"
         self.origin = pose
         self.old = ids
         self.goal, self.target_ids = goal, target
@@ -52,7 +55,7 @@ class Down(DynamicPlanner):
             pose[:3],
             model=None,
             speed=0.1,
-            gait="continuous-crawl",
+            gait="trot" if self.diagonal else "continuous-crawl",
             prior=None,
             horizon=horizon,
         )
@@ -77,17 +80,25 @@ class Down(DynamicPlanner):
                 dst += end
 
     def _plan(self):
-        ticks = 1000
-        for k, leg in enumerate([1, 2, 0, 3]):
-            start = 145 + 215 * k
-            self.transfers.append(Transfer(start, start + 180, (leg,), self.target_ids, self.goal))
+        if self.diagonal:
+            ticks = 500
+            # FR + RL then FL + RR. Leave 140 ms of four-foot transfer.
+            swings = [(70, (1, 2)), (320, (0, 3))]
+        else:
+            ticks = 1000
+            swings = [(145 + 215 * k, (leg,)) for k, leg in enumerate((1, 2, 0, 3))]
+        for start, legs in swings:
+            self.transfers.append(Transfer(start, start + 180, legs, self.target_ids, self.goal))
         self._compile([60, 60 + ticks], [self.origin, body(self.goal)])
         for tr in self.transfers:
-            self.sid[: tr.end, tr.legs[0]] = self.old[tr.legs[0]]
+            for leg in tr.legs:
+                self.sid[: tr.end, leg] = self.old[leg]
         self.fit()
         self.joints = angles(self.pose, self.rotations, self.path)
 
     def reference(self, time, feet, measured):
+        if self.fallback_pending:
+            raise RuntimeError("persistent support loss in descent")
         ids = self.stairs.associate_contacts(feet, (measured >= 1))
         r = self.update(time, feet, None, ids, measured)
         r.preview_joints = self.joints[max(0, self.index - 1) + self.nodes[:-1]]

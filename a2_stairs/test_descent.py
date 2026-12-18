@@ -68,6 +68,34 @@ class DescentTests(unittest.TestCase):
         np.testing.assert_allclose(p.path[-1], goal)
         self.assertTrue((p.sid[-1] == target).all())
 
+    def test_trot_diagonals(self):
+        model = StairModel(
+            (Surface(0, 0, 1, -0.4, 0.4, 0.23, 0.3), Surface(1, -0.2, 0, -0.4, 0.4, 0, 0.3)), 1
+        )
+        f, ids = station(model, 0, None)
+        goal, target = station(model, 1, None)
+        p = Down(model, f, ids, body(f), goal, target, 12, gait="trot")
+        self.assertEqual([tr.legs for tr in p.transfers], [(1, 2), (0, 3)])
+        self.assertEqual(p.support.sum(1).min(), 2)
+        self.assertLess(p.transfers[0].end, p.transfers[1].start)
+        for tr in p.transfers:
+            for leg in tr.legs:
+                self.assertFalse(p.support[tr.start : tr.end, leg].any())
+                self.assertTrue((p.sid[: tr.end, leg] == ids[leg]).all())
+                self.assertTrue((p.sid[tr.end :, leg] == target[leg]).all())
+        np.testing.assert_allclose(p.path[-1], goal)
+
+    def test_trot_closed_loop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            s = simulate([0.15, 0.23, 0.1], False, folder, gait="trot")
+            self.assertTrue(s["completed"], s)
+            self.assertEqual(s["min_support"], 2)
+            self.assertGreater(s["two_s"], 1.0)
+            with np.load(folder + "/loads.npz") as raw:
+                air = raw["load"] < 1
+                for pair in ([True, False, False, True], [False, True, True, False]):
+                    self.assertGreater(np.sum((air == pair).all(axis=1)), 100)
+
     def test_single_drop(self):
         with tempfile.TemporaryDirectory() as folder:
             result = simulate([0.23], True, folder)

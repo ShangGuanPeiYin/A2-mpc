@@ -44,6 +44,15 @@ def render(folder, seed, preview=False):
     mint = "#5ee1ce" if label == "实心" else "#ffb954"
     if not cn:
         label = "SOLID" if s["scene"]["solid"] else "OPEN"
+    trot = s.get("gait") == "trot"
+    if trot:
+        with np.load(folder / "loads.npz") as measured:
+            # Each saved pose corresponds to the load at the same 500 Hz tick.
+            contacts = measured["load"][::10] >= 1.0
+        if len(contacts) != len(q):
+            raise ValueError("Load and pose logs are not aligned")
+        legs = ("左前", "右前", "左后", "右后") if cn else ("FL", "FR", "RL", "RR")
+        small = face(18)
     out = folder / "right.mp4"
     with mujoco.Renderer(m, h, w) as renderer:
         cmd = [
@@ -89,6 +98,24 @@ def render(folder, seed, preview=False):
                 draw.rectangle((23, 17, 29, 43), fill=mint)
                 draw.text((44, 8), "A2   /   V5", font=name, fill="white")
                 title = f"{label}楼梯   ·   倒退下楼" if cn else label + "   /   REVERSE DESCENT"
+                if trot:
+                    title += "   /   Trot"
+                    # Top view with the nose pointing right, as in the recording.
+                    draw.rounded_rectangle((18, 400, 208, 607), radius=12, fill=navy)
+                    draw.text(
+                        (40, 410),
+                        "承重足   ·   机头 →" if cn else "LOAD   /   HEAD >",
+                        font=small,
+                        fill="white",
+                    )
+                    for leg, loaded in enumerate(contacts[i]):
+                        x = 124 if leg < 2 else 36
+                        y = 455 if leg % 2 == 0 else 528
+                        color = "#5ee1ce" if loaded else "#34465e"
+                        draw.rounded_rectangle((x, y, x + 65, y + 56), radius=9, fill=color)
+                        draw.text(
+                            (x + 13, y + 12), legs[leg], font=small, fill=navy if loaded else "white"
+                        )
                 draw.text((205, 8), title, font=name, fill=mint)
                 draw.text(
                     (662, 13),

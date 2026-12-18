@@ -17,7 +17,7 @@ from .descent_lidar import Dual, DownMap
 from .descent import Down, station, body
 
 
-def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=False):
+def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=False, gait="crawl"):
     out = Path(out)
     out.mkdir(exist_ok=True, parents=True)
     scene = dict(steps=len(heights), solid=solid, rise=heights)
@@ -36,7 +36,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
     predictor = TorquePreview(
         Timing("stress", 4, 5, 2, 220, True, 6, 5), 0.002, robot.actuator_ctrlrange[:, 1]
     )
-    mpc = PreviewMPC(robot, mu=0.32, horizon=8)
+    mpc = PreviewMPC(robot, mu=0.32, horizon=12 if gait == "trot" else 8)
     wbc = WholeBodyController(robot, "mujoco", mu=0.32, joint_speeds=speed_limits(robot))
     n = 0
     plan = None
@@ -76,7 +76,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
                 if not last or (n >= last and mapper.bottom is None):
                     raise RuntimeError("no lower band")
                 goal, target = station(terrain, n, mapper.bottom)
-                plan = Down(terrain, feet, ids, pose, goal, target, mpc.horizon)
+                plan = Down(terrain, feet, ids, pose, goal, target, mpc.horizon, gait=gait)
                 if verbose:
                     print(
                         "plan",
@@ -166,6 +166,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
         np.savetxt(out / "trace", log, fmt="%.4f")
     result = dict(
         reason=reason,
+        gait=gait,
         n=n,
         time=d.time,
         collision=collision,
@@ -197,6 +198,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
+    p.add_argument("--gait", choices=("crawl", "trot"), default="crawl")
     p.add_argument("--steps", type=int, default=3)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--rise", type=float)
@@ -212,5 +214,14 @@ if __name__ == "__main__":
         else np.random.default_rng(a.seed).uniform(0.1, 0.23, a.steps).tolist()
     )
     print(
-        simulate(h, a.solid, a.out, seed=a.lidar_seed, verbose=True, dropout=a.dropout, record=a.record)
+        simulate(
+            h,
+            a.solid,
+            a.out,
+            seed=a.lidar_seed,
+            verbose=True,
+            dropout=a.dropout,
+            record=a.record,
+            gait=a.gait,
+        )
     )
