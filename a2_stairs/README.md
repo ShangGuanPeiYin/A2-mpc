@@ -68,3 +68,18 @@ python -m a2_stairs.compare "$out/original" "$out/qp" --out "$out"
 - `peak_torque_change_Nm` 为任一关节相邻 2 ms 指令的最大绝对变化，不含首帧。力矩平滑为软惩罚，未标定电机带宽。
 - `max_stance_foot_drift_m` 为同一踏面连续承重期间球心相对起点的最大水平位移，含滚动。`cumulative_contact_slide_m` 分足积分接触点切向速率。`min_loaded_edge_m` 为非地面承重期间足中心至踏面边界的最小水平距离。
 - `paired.csv` 保留所有起点的结果，`comparison.json` 仅对两版都成功的匹配试验统计均值和极值，另列各自通过数。
+
+### 平地八向行走
+
+在仓库根目录执行，机头保持初始朝向，方向以机头为前，左侧为正 y。
+每个方向默认 14 个半步，每半步 0.30 秒。速度默认 0.20 m/s，上限 0.25 m/s。
+换向时在一个半步内线性过渡速度。测试场地为 4 m 正方形，参考中心限于各轴 ±1.45 m。
+
+```bash
+python -m a2_stairs.flat left --speed 0.2
+python -m a2_stairs.flat front front-left left back-left back back-right right front-right --half-steps 7 --save eight.npz
+```
+
+平地模式单独运行，假设地面水平，使用延迟的仿真位姿、对角步态、ForceMPC 和 WBC。
+指令延迟 4 ms、电机时间常数 5 ms、反馈延迟 2 ms。未接入 LiDAR 自动切换楼梯。
+输出包括终点位置、跟踪误差、最大横滚或俯仰绝对值、最大偏航绝对值及最后 0.2 秒的最大水平速度。
