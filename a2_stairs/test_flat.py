@@ -26,3 +26,24 @@ class FlatTests(unittest.TestCase):
     def test_reject_overspeed(self):
         with self.assertRaises(ValueError):
             FlatPlan([[.2, .2]])
+
+    def test_turn_and_arc(self):
+        for direction, rate in [('turn', .5), ('front', -.4)]:
+            with self.subTest(direction=direction):
+                cmd = route([direction], strides=6, yaw_rate=rate)
+                log = simulate(cmd)
+                result = metrics(log)
+                self.assertAlmostEqual(result['end_yaw_deg'], np.degrees(rate*1.8), delta=1.)
+                self.assertLess(result['end_error_mm'], 10)
+                self.assertLess(result['max_tilt_deg'], 2)
+                self.assertLess(result['stop_speed'], .02)
+                if direction == 'turn':
+                    self.assertLess(result['max_error_mm'], 10)
+                else:
+                    self.assertLess(result['y_m'], -.08)
+
+    def test_turn_limits(self):
+        with self.assertRaises(ValueError):
+            FlatPlan([[0,0,.51]])
+        with self.assertRaises(ValueError):
+            route(['turn'])

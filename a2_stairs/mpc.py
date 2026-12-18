@@ -53,7 +53,9 @@ class ForceMPC:
         inverse_inertia = np.linalg.inv(inertia)
         orientation_error = Rotation.from_matrix(R @ ref.base_rot.T).as_rotvec()
         state = np.r_[data.xpos[self.root] - ref.base_pos, orientation_error,
-                      data.qvel[:3] - ref.base_vel, R @ data.qvel[3:6]]
+                      data.qvel[:3] - ref.base_vel[:3], R @ data.qvel[3:6]]
+        if len(ref.base_vel) == 6:
+            state[9:] -= ref.base_vel[3:]
         A = np.eye(12)
         A[:6, 6:] = dt*np.eye(6)
         gravity = np.r_[self.model.opt.gravity, [0., 0., 0.]]
@@ -64,7 +66,7 @@ class ForceMPC:
         contacts[0] = ref.stance
         for k in range(H):
             # Every future touchdown gets its own moment arm about the predicted COM.
-            predicted_com = com + k*dt*ref.base_vel
+            predicted_com = com + k*dt*ref.base_vel[:3]
             G = np.zeros((6, 12))
             for leg, foot in enumerate(ref.preview_feet[k]):
                 sl = slice(leg*3, leg*3 + 3)

@@ -69,16 +69,22 @@ python -m a2_stairs.compare "$out/original" "$out/qp" --out "$out"
 - `max_stance_foot_drift_m` 为同一踏面连续承重期间球心相对起点的最大水平位移，含滚动。`cumulative_contact_slide_m` 分足积分接触点切向速率。`min_loaded_edge_m` 为非地面承重期间足中心至踏面边界的最小水平距离。
 - `paired.csv` 保留所有起点的结果，`comparison.json` 仅对两版都成功的匹配试验统计均值和极值，另列各自通过数。
 
-### 平地八向行走
+### 平地八向行走与转向
 
-在仓库根目录执行，机头保持初始朝向，方向以机头为前，左侧为正 y。
+在仓库根目录执行，默认保持初始朝向。速度指令以当前机头为前，左侧为正 y。
 每个方向默认 14 个半步，每半步 0.30 秒。速度默认 0.20 m/s，上限 0.25 m/s。
 换向时在一个半步内线性过渡速度。测试场地为 4 m 正方形，参考中心限于各轴 ±1.45 m。
 
 ```bash
 python -m a2_stairs.flat left --speed 0.2
+# 原地左转约 90 度，负值为右转
+python -m a2_stairs.flat turn --yaw-rate 0.436332 --half-steps 12
+# 边前进边右转
+python -m a2_stairs.flat front --speed 0.2 --yaw-rate -0.4
 python -m a2_stairs.flat front front-left left back-left back back-right right front-right --half-steps 7 --save eight.npz
 ```
+
+`--yaw-rate` 以 rad/s 为单位，范围 ±0.5，作用于整条命令。每段目标转角等于角速度乘半步数再乘 0.30 秒。Python 可通过 `simulate(commands)` 按半步传入不同的 `[vx, vy, wz]`，也兼容原有的 `[vx, vy]`。输出中 `end_yaw_deg` 是展开后的最终偏航角，`max_yaw_deg` 是主值范围内的最大绝对值。指令在仿真前给定。
 
 平地模式单独运行，假设地面水平，使用延迟的仿真位姿、对角步态、ForceMPC 和 WBC。
 指令延迟 4 ms、电机时间常数 5 ms、反馈延迟 2 ms。未接入 LiDAR 自动切换楼梯。
