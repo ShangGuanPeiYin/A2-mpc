@@ -46,6 +46,7 @@ class DynamicPlanner(Planner):
 
     dt = .002
     preview_dt = .06
+    release_force = 6.
 
     def __init__(self, stair_model, initial_feet, initial_base_pos, *, model, speed,
                  gait, prior, horizon):
@@ -396,7 +397,7 @@ class DynamicPlanner(Planner):
                 # Never release the next diagonal until the other one has load.
                 keep = self.support[i]
                 stable = (self.confirm >= 3) & (support_ids == self.sid[i])
-                ready = np.all(stable[keep]) and np.all(force[list(tr.legs)] < 6.)
+                ready = np.all(stable[keep]) and np.all(force[list(tr.legs)] < self.release_force)
                 if not ready:
                     self.wait += 1
                     self.delayed_ticks += 1

@@ -1,0 +1,216 @@
+"""Run one dual-scanner reverse descent in MuJoCo."""
+
+import argparse, json
+from pathlib import Path
+import numpy as np
+import mujoco
+from .model import build_model, initialize, LEGS
+from .flat import HOME
+from .down_score import score
+from .evaluation import Evaluator
+from .latency import Timing, Feedback, TorquePreview, foot_loads
+from .motor import MotorResponse
+from .control import WholeBodyController
+from .mpc import PreviewMPC
+from .adaptive import speed_limits
+from .descent_lidar import Dual, DownMap
+from .descent import Down, station, body
+
+
+def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=False):
+    out = Path(out)
+    out.mkdir(exist_ok=True, parents=True)
+    scene = dict(steps=len(heights), solid=solid, rise=heights)
+    m = build_model(**scene)
+    d = mujoco.MjData(m)
+    base = np.array([0.2 * (len(heights) - 1) + 0.44, 0, sum(heights) + 0.43])
+    feet = np.column_stack((HOME + base[:2], np.full(4, sum(heights) + 0.032)))
+    initialize(m, d, base, np.eye(3), feet)
+    index = {m.geom(leg + "_foot_collision").id: i for i, leg in enumerate(LEGS)}
+    robot = build_model(0, robot_only=True)
+    state = mujoco.MjData(robot)
+    dual = Dual(seed)
+    mapper = DownMap()
+    motor = MotorResponse(12, 0.002, 4, 5)
+    fb = Feedback(1)
+    predictor = TorquePreview(
+        Timing("stress", 4, 5, 2, 220, True, 6, 5), 0.002, robot.actuator_ctrlrange[:, 1]
+    )
+    mpc = PreviewMPC(robot, mu=0.32, horizon=8)
+    wbc = WholeBodyController(robot, "mujoco", mu=0.32, joint_speeds=speed_limits(robot))
+    n = 0
+    plan = None
+    ids = np.zeros(4, int)
+    pose = np.r_[base, 0.0, 0.0, 0.0]
+    ev = Evaluator(m, d, out, save_replay=False)
+    history = []
+    frames = []
+    scans = {}
+    hold = None
+    latest = -250
+    # Static pre-roll, then run physics continuously with no state resets.
+    last = 0
+    reason = "timeout"
+    collision = None
+    log = []
+    try:
+        for k in range(-250, 40000):
+            points = dual.tick(k, m, d)
+            if points is not None and (dropout is None or k * 0.002 < dropout):
+                latest = k
+                if record:
+                    for j, xyz in enumerate(points):
+                        scans[f"t{k-110}_{j}"] = xyz.astype(np.float32)
+                mapper.observe(points, k * 0.002)
+            if k - latest > 150 and plan is not None:
+                hold = "scan timeout"
+            if k < 0:
+                continue
+            if len(mapper.levels) != last:
+                terrain = mapper.terrain()
+                geometry = build_model(terrain.steps, surfaces=terrain.surfaces)
+                last = len(mapper.levels)
+                if verbose:
+                    print("map", np.round(mapper.events[-1], 4))
+            if plan is None:
+                if not last or (n >= last and mapper.bottom is None):
+                    raise RuntimeError("no lower band")
+                goal, target = station(terrain, n, mapper.bottom)
+                plan = Down(terrain, feet, ids, pose, goal, target, mpc.horizon)
+                if verbose:
+                    print(
+                        "plan",
+                        n,
+                        round(d.time, 3),
+                        np.round(plan.joints[:, 2::3].max(0), 3),
+                        np.round(plan.joints[:, 2::3].min(0), 3),
+                    )
+                stand = 0
+            loads = foot_loads(m, d, index)
+            meas = fb.sample(d.qpos, d.qvel, loads)
+            state.qpos[:], state.qvel[:], f = predictor.predict(geometry, meas)
+            state.time = d.time
+            mujoco.mj_forward(robot, state)
+            ref = plan.reference(d.time, state.site_xpos[wbc.sites], meas[2])
+            forces = mpc.compute(state, ref)
+            tau = wbc.compute(
+                state,
+                ref.feet,
+                ref.foot_vel,
+                ref.foot_acc,
+                ref.base_pos,
+                ref.base_rot,
+                ref.base_vel,
+                ref.stance,
+                forces,
+                loading=ref.loading,
+                base_acc=ref.base_acc,
+            )
+            command = predictor.command(tau)
+            history.append(
+                (
+                    d.qpos.copy(),
+                    d.qvel.copy(),
+                    d.geom_xpos[ev.feet],
+                    loads,
+                    ref.scheduled_loading,
+                    command,
+                    d.actuator_force.copy(),
+                    d.geom_xmat[ev.feet],
+                )
+            )
+            if k % 10 == 0:
+                frames.append(d.qpos.copy())
+            ev._sample_shanks(d)
+            if k > 0:
+                for c in d.contact:
+                    if c.geom1 not in index and c.geom2 not in index and not collision:
+                        collision = (d.time, m.geom(c.geom1).name, m.geom(c.geom2).name)
+            if verbose and k % 5 == 0:
+                log.append(
+                    np.concatenate(
+                        (
+                            [d.time, plan.index],
+                            d.qpos[:3] - ref.base_pos,
+                            loads,
+                            f,
+                            ref.loading,
+                            d.qpos[9::3],
+                        )
+                    )
+                )
+            d.ctrl[:] = motor.step(command)
+            mujoco.mj_step(m, d)
+            mujoco.mj_forward(m, d)
+            if ref.done:
+                stand += 1
+                if n + 1 >= last and mapper.bottom is None and stand > 200:
+                    hold = "no confirmed lower band"
+                if hold:
+                    if stand >= 1000:
+                        reason = "hold: " + hold
+                        break
+                elif mapper.bottom is not None and n == mapper.bottom + 2:
+                    if stand >= 1000:
+                        reason = "bottom"
+                        break
+                elif stand >= 20 and (n + 1 < last or mapper.bottom is not None):
+                    if verbose:
+                        print("end", n, collision, mpc.failures, np.round(loads), plan.delayed_ticks)
+                    n += 1
+                    feet, ids, pose = goal, target, body(goal)
+                    plan = None
+    except RuntimeError as e:
+        reason = str(e)
+    if verbose:
+        np.savetxt(out / "trace", log, fmt="%.4f")
+    result = dict(
+        reason=reason,
+        n=n,
+        time=d.time,
+        collision=collision,
+        lidar_seed=seed,
+        scans=mapper.scans,
+        mpc=mpc.failures,
+        levels=mapper.events,
+        scene=scene,
+    )
+    result.update(score(m, ev, history, reason))
+
+    np.save(out / "motion", np.array(frames))
+    if record:
+        np.savez(out / "clouds.npz", **scans)
+    ev._csv_file.close()
+    ev._events_file.close()
+    result["completed"] = bool(
+        result["bottom"]
+        and collision is None
+        and mpc.failures == 0
+        and result["min_support"] >= 2
+        and result["crossings"] == 4 * len(heights)
+    )
+    tmp = out / "summary.tmp"
+    tmp.write_text(json.dumps(result, indent=2))
+    tmp.replace(out / "summary.json")
+    return result
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--steps", type=int, default=3)
+    p.add_argument("--seed", type=int, default=2026)
+    p.add_argument("--rise", type=float)
+    p.add_argument("--dropout", type=float)
+    p.add_argument("--lidar-seed", type=int, default=42)
+    p.add_argument("--record", action="store_true")
+    p.add_argument("--solid", action="store_true")
+    p.add_argument("--out", default="test")
+    a = p.parse_args()
+    h = (
+        [a.rise] * a.steps
+        if a.rise
+        else np.random.default_rng(a.seed).uniform(0.1, 0.23, a.steps).tolist()
+    )
+    print(
+        simulate(h, a.solid, a.out, seed=a.lidar_seed, verbose=True, dropout=a.dropout, record=a.record)
+    )

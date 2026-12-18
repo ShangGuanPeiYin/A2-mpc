@@ -83,3 +83,12 @@ python -m a2_stairs.flat front front-left left back-left back back-right right f
 平地模式单独运行，假设地面水平，使用延迟的仿真位姿、对角步态、ForceMPC 和 WBC。
 指令延迟 4 ms、电机时间常数 5 ms、反馈延迟 2 ms。未接入 LiDAR 自动切换楼梯。
 输出包括终点位置、跟踪误差、最大横滚或俯仰绝对值、最大偏航绝对值及最后 0.2 秒的最大水平速度。
+
+### V5 双雷达倒退下楼
+
+从楼顶开始，由前后两路模拟点云建立下行踏面地图。使用独立下行入口，保持机头朝上坡。运行示例、时延模型、适用条件及验收口径见 [V5](V5.md)。
+
+```bash
+OPENBLAS_NUM_THREADS=1 python -m a2_stairs.down_run --steps 20 --seed 2026 --out results/a2_stairs/descending/2026
+MUJOCO_GL=egl python -m a2_stairs.down_video results/a2_stairs/descending/2026
+```

@@ -1,0 +1,82 @@
+"""V5 unit checks plus closed-loop smoke tests."""
+
+import tempfile
+import unittest
+
+import mujoco
+import numpy as np
+
+from .descent import station, Down, body
+from .descent_lidar import Dual, DownMap, mounts
+from .down_run import simulate
+from .model import build_model
+from .terrain import StairModel, Surface
+
+
+class DescentTests(unittest.TestCase):
+    def test_mount_chain(self):
+        (front, R), (rear, Q) = mounts()
+        np.testing.assert_allclose(front, [0.33767, 0, 0.08134])
+        np.testing.assert_allclose(rear, [-0.279974, 0, 0.087337], atol=4e-6)
+        np.testing.assert_allclose(R[:, 2], [1.0, 0, 0], atol=5e-6)
+        np.testing.assert_allclose(Q[:, 2], [-1.0, 0, 0], atol=5e-6)
+
+    def test_timestamp(self):
+        dual = Dual(42)
+        m = build_model(0)
+        d = mujoco.MjData(m)
+        d.qpos[:3] = [0, 0, 0.44]
+        mujoco.mj_forward(m, d)
+        for k in range(110):
+            self.assertIsNone(dual.tick(k, m, d))
+        front, rear = dual.tick(110, m, d)
+        self.assertGreater(len(front), 100)
+        self.assertGreater(len(rear), 100)
+        self.assertLess(rear[:, 0].mean(), 0)
+        self.assertGreater(front[:, 0].mean(), 0)
+
+    def test_missing_lane_and_confirmation(self):
+        m = DownMap()
+
+        def plane(lo, hi, z):
+            x, y = np.meshgrid(np.linspace(lo, hi, 100), np.linspace(-0.3, 0.3, 31))
+            return np.column_stack((x.ravel(), y.ravel(), np.full(x.size, z)))
+
+        first = plane(0, 1, 0.4)
+        lower = plane(-0.2, -0.01, 0.17)
+        empty = np.zeros((0, 3))
+        for i, frame in enumerate([first, first, lower[lower[:, 1] > 0], empty, lower, lower]):
+            m.observe([frame, empty], 0.1 * i)
+            self.assertEqual(len(m.levels), [0, 1, 1, 1, 1, 2][i])
+        self.assertIsNone(m.bottom)
+        for i in range(2):
+            m.observe([empty, plane(-1, -0.22, 0.0)], 0.6 + 0.1 * i)
+        self.assertEqual(m.bottom, 2)
+
+    def test_down_arc_and_stance(self):
+        model = StairModel(
+            (Surface(0, 0, 1, -0.4, 0.4, 0.23, 0.3), Surface(1, -0.2, 0, -0.4, 0.4, 0, 0.3)), 1
+        )
+        f, ids = station(model, 0, None)
+        goal, target = station(model, 1, None)
+        p = Down(model, f, ids, body(f), goal, target, 8)
+        self.assertEqual(p.support.sum(1).min(), 3)
+        self.assertTrue(np.isfinite(p.joints).all())
+        for leg in [2, 3]:
+            edge = np.flatnonzero(p.path[:, leg, 0] < 0)[0]
+            self.assertGreater(p.path[edge, leg, 2], 0.23 + 0.032 + 0.03)
+        np.testing.assert_allclose(p.path[-1], goal)
+        self.assertTrue((p.sid[-1] == target).all())
+
+    def test_single_drop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = simulate([0.23], True, folder)
+            self.assertTrue(result["completed"], result)
+            self.assertEqual(result["crossings"], 4)
+
+    def test_lost_scans(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = simulate([0.10, 0.23, 0.15], False, folder, dropout=2.8)
+            self.assertFalse(result["bottom"])
+            self.assertEqual(result["reason"], "hold: scan timeout")
+            self.assertTrue(np.all(np.load(folder + "/loads.npz")["load"][-500:] > 1))
