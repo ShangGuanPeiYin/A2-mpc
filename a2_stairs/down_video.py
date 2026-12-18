@@ -44,7 +44,7 @@ def render(folder, seed, preview=False):
     mint = "#5ee1ce" if label == "实心" else "#ffb954"
     if not cn:
         label = "SOLID" if s["scene"]["solid"] else "OPEN"
-    trot = s.get("gait") == "trot"
+    trot = s.get("gait") in ("trot", "step-trot")
     if trot:
         with np.load(folder / "loads.npz") as measured:
             # Each saved pose corresponds to the load at the same 500 Hz tick.

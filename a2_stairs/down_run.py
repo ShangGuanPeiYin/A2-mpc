@@ -14,7 +14,7 @@ from .control import WholeBodyController
 from .mpc import PreviewMPC
 from .adaptive import speed_limits
 from .descent_lidar import Dual, DownMap
-from .descent import Down, station, body
+from .descent import Down, station, body, rolling
 
 
 def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=False, gait="crawl"):
@@ -36,8 +36,9 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
     predictor = TorquePreview(
         Timing("stress", 4, 5, 2, 220, True, 6, 5), 0.002, robot.actuator_ctrlrange[:, 1]
     )
-    mpc = PreviewMPC(robot, mu=0.32, horizon=12 if gait == "trot" else 8)
+    mpc = PreviewMPC(robot, mu=0.32, horizon=12 if gait != "crawl" else 8)
     wbc = WholeBodyController(robot, "mujoco", mu=0.32, joint_speeds=speed_limits(robot))
+    previous = None
     n = 0
     plan = None
     ids = np.zeros(4, int)
@@ -75,8 +76,32 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
             if plan is None:
                 if not last or (n >= last and mapper.bottom is None):
                     raise RuntimeError("no lower band")
-                goal, target = station(terrain, n, mapper.bottom)
-                plan = Down(terrain, feet, ids, pose, goal, target, mpc.horizon, gait=gait)
+                goal, target = station(terrain, n, mapper.bottom, continuous=gait == "trot")
+                if gait == "trot":
+                    plan = rolling(
+                        terrain,
+                        n,
+                        mapper.bottom,
+                        feet,
+                        ids,
+                        pose,
+                        goal,
+                        target,
+                        mpc.horizon,
+                        previous,
+                        hold,
+                    )
+                else:
+                    plan = Down(
+                        terrain,
+                        feet,
+                        ids,
+                        pose,
+                        goal,
+                        target,
+                        mpc.horizon,
+                        gait="trot" if gait == "step-trot" else gait,
+                    )
                 if verbose:
                     print(
                         "plan",
@@ -142,7 +167,13 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
             d.ctrl[:] = motor.step(command)
             mujoco.mj_step(m, d)
             mujoco.mj_forward(m, d)
-            if ref.done:
+            if gait == "trot" and plan.index == plan.stop and np.any(plan.outgoing) and not ref.done:
+                if plan.active:
+                    raise RuntimeError("unconfirmed landing at stride boundary")
+                previous, plan = plan, None
+                n += 1
+                feet, ids, pose = goal, target, body(goal)
+            elif ref.done:
                 stand += 1
                 if n + 1 >= last and mapper.bottom is None and stand > 200:
                     hold = "no confirmed lower band"
@@ -159,7 +190,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
                         print("end", n, collision, mpc.failures, np.round(loads), plan.delayed_ticks)
                     n += 1
                     feet, ids, pose = goal, target, body(goal)
-                    plan = None
+                    previous, plan = plan, None
     except RuntimeError as e:
         reason = str(e)
     if verbose:
@@ -198,7 +229,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--gait", choices=("crawl", "trot"), default="crawl")
+    p.add_argument("--gait", choices=("crawl", "trot", "step-trot"), default="crawl")
     p.add_argument("--steps", type=int, default=3)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--rise", type=float)

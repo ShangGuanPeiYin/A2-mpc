@@ -15,7 +15,7 @@ def body(f):
     return p
 
 
-def station(terrain, n, bottom):
+def station(terrain, n, bottom, *, continuous=False):
     ids = np.maximum(0, [n - 2, n - 2, n, n])
     if bottom is not None:
         ids = np.minimum(ids, bottom)
@@ -30,7 +30,8 @@ def station(terrain, n, bottom):
         else:
             x[leg] = 0.5 * (s.xmin + s.xmax)
         z[leg] = s.z + FOOT_RADIUS
-    x += [-0.027, 0.022, 0.023, -0.023]
+    # Stagger diagonal landings fore/aft to keep leg lengths feasible during transfer.
+    x += [-0.024, 0.047, 0.040, -0.032] if continuous and n > 0 else [-0.027, 0.022, 0.023, -0.023]
     feet = np.column_stack((x, [0.211, -0.211, 0.211, -0.211], z))
     for (x, y, _), sid in zip(feet, ids):
         s = terrain.surfaces[sid]
@@ -145,3 +146,86 @@ class Down(DynamicPlanner):
             arr[:, [0, 2, 4]] = np.gradient(
                 (self.pose if j == 1 else self.velocity)[:, [0, 2, 4]], self.dt, axis=0
             )
+
+
+class ContinuousDown(Down):
+    """One stride of a rolling trot. The last visible landing is a stop."""
+
+    start_tick = 60
+    period = 500
+    offset = 80
+
+    def __init__(self, terrain, feet, ids, pose, goal, target, horizon, incoming, outgoing):
+        self.incoming = incoming
+        self.outgoing = outgoing
+        super().__init__(terrain, feet, ids, pose, goal, target, horizon, gait="trot")
+
+    def _plan(self):
+        # The rear pair descends first. Allow more time for it to find
+        # support while the front feet are still on the upper landing.
+        swing_ticks = 190 if self.old.max() < 2 else 164
+        for k, legs in enumerate(((1, 2), (0, 3))):
+            start = self.offset + self.period // 2 * k
+            self.transfers.append(
+                Transfer(start, start + swing_ticks, legs, self.target_ids, self.goal)
+            )
+        self._compile([self.start_tick, self.start_tick + self.period], [self.origin, body(self.goal)])
+        for tr in self.transfers:
+            for leg in tr.legs:
+                self.sid[: tr.end, leg] = self.old[leg]
+        self.curve()
+        self.fit()
+        # Only pitch varies, so the Euler rate is the world angular velocity.
+        section = slice(self.start_tick, self.stop + 1)
+        self.velocity[section] = np.gradient(self.pose[section], self.dt, axis=0, edge_order=2)
+        self.accel[section] = np.gradient(self.velocity[section], self.dt, axis=0, edge_order=2)
+        self.joints = angles(self.pose, self.rotations, self.path)
+
+    def curve(self):
+        from scipy.interpolate import BPoly
+        from scipy.spatial.transform import Rotation
+
+        t = self.period * self.dt
+        zero = np.zeros(6)
+        spline = BPoly.from_derivatives(
+            [0, t], [[self.origin, self.incoming, zero], [body(self.goal), self.outgoing, zero]]
+        )
+        self.pose[:] = spline(
+            np.clip(np.arange(len(self.pose)) - self.start_tick, 0, self.period) * self.dt
+        )
+        self.rotations = Rotation.from_euler("xyz", self.pose[:, 3:]).as_matrix()
+
+    def extend_preview(self, future):
+        count = len(self.pose) - self.stop
+        # Begin unloading before crossing the seam, without pre-empting touchdown.
+        ramp = np.minimum(
+            self.loads[self.stop - self.start_tick : self.stop], future.loads[: self.start_tick]
+        )
+        self.loads[self.stop - self.start_tick : self.stop] = ramp
+        for name in ("path", "pose", "rotations", "velocity", "loads", "support", "joints"):
+            getattr(self, name)[self.stop :] = getattr(future, name)[
+                self.start_tick : self.start_tick + count
+            ]
+
+
+def rolling(terrain, n, bottom, feet, ids, pose, goal, target, horizon, previous, hold):
+    cls = ContinuousDown
+    incoming = previous.outgoing if previous else np.zeros(6)
+    end = bottom + 2 if bottom is not None else terrain.steps
+    outgoing = np.zeros(6)
+    # Keep the stationary approach and the first downhill transfer. Blend
+    # only into a *confirmed* stride. At a map frontier retain the stop.
+    if 1 < n < end and not hold:
+        following, next_ids = station(terrain, n + 1, bottom, continuous=True)
+        outgoing = (body(following) - pose) / (2 * cls.period * cls.dt)
+    plan = cls(terrain, feet, ids, pose, goal, target, horizon, incoming, outgoing)
+    if previous is not None and np.any(incoming):
+        plan.index = cls.start_tick
+        plan.confirm = previous.confirm.copy()
+        plan.missing = previous.missing.copy()
+    if np.any(outgoing):
+        future = cls(
+            terrain, goal, target, body(goal), following, next_ids, horizon, outgoing, np.zeros(6)
+        )
+        plan.extend_preview(future)
+    return plan

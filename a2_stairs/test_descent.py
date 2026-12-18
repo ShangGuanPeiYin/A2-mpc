@@ -6,7 +6,7 @@ import unittest
 import mujoco
 import numpy as np
 
-from .descent import station, Down, body
+from .descent import station, Down, body, rolling
 from .descent_lidar import Dual, DownMap, mounts
 from .down_run import simulate
 from .model import build_model
@@ -84,6 +84,39 @@ class DescentTests(unittest.TestCase):
                 self.assertTrue((p.sid[: tr.end, leg] == ids[leg]).all())
                 self.assertTrue((p.sid[tr.end :, leg] == target[leg]).all())
         np.testing.assert_allclose(p.path[-1], goal)
+
+    def test_trot_blends_only_confirmed_steps(self):
+        surfaces = (Surface(0, 0, 1, -0.4, 0.4, 0.8, 0.3),) + tuple(
+            Surface(i, -0.2 * i, 0.2 * (1 - i), -0.4, 0.4, 0.8 - 0.17 * i, 0.3) for i in range(1, 5)
+        )
+
+        def stride(n, visible, previous=None, hold=None):
+            terrain = StairModel(surfaces[: visible + 1], visible)
+            feet, ids = station(terrain, n - 1, None, continuous=True)
+            goal, target = station(terrain, n, None, continuous=True)
+            return rolling(terrain, n, None, feet, ids, body(feet), goal, target, 12, previous, hold)
+
+        p = stride(2, 3)
+        q = stride(3, 4, p)
+        self.assertLess(p.outgoing[0], -0.15)
+        self.assertEqual(q.index, q.start_tick)
+        np.testing.assert_allclose(q.incoming, p.outgoing)
+        for name in ("pose", "path", "loads", "support"):
+            np.testing.assert_allclose(getattr(p, name)[p.stop], getattr(q, name)[q.index])
+        np.testing.assert_allclose(p.velocity[p.stop - 1], q.velocity[q.index], atol=0.01)
+        self.assertLess(p.loads[p.stop - 1, 1], 0.95)
+        self.assertTrue((p.support.sum(axis=1) >= 2).all())
+        for stop in (stride(3, 3, p), stride(3, 4, p, hold="scan timeout")):
+            np.testing.assert_allclose(stop.outgoing, 0)
+            np.testing.assert_allclose(stop.velocity[stop.stop], 0, atol=1e-3)
+            self.assertTrue(stop.support[stop.stop :].all())
+
+    def test_trot_scan_loss_during_blend(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = simulate([0.15] * 7, False, folder, gait="trot", dropout=3.7)
+            self.assertEqual(result["reason"], "hold: scan timeout")
+            self.assertFalse(result["completed"])
+            self.assertTrue(np.all(np.load(folder + "/loads.npz")["load"][-500:] > 1))
 
     def test_trot_closed_loop(self):
         with tempfile.TemporaryDirectory() as folder:
