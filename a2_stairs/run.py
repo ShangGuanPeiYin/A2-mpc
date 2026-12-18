@@ -30,7 +30,7 @@ PLANT_DT = .002
 
 def simulate(args):
     # Retain compatibility with pre-QP experiment scripts passing a Namespace.
-    defaults = dict(fault=None, fault_at=7., terrain=None, lidar_range=2.5, lidar_noise=.002, lidar_dropout=.05,
+    defaults = dict(solid=False, fault=None, fault_at=7., terrain=None, lidar_range=2.5, lidar_noise=.002, lidar_dropout=.05,
                     lidar_seed=42, scene_rise=.20, scene_run=.20, scene_origin=0.,
                     controller='v2', gait='auto', target_speed=.25, gait_reference=DEFAULT_REFERENCE,
                     mpc_horizon=20, plant_friction=FRICTION, control_mu=None, map_dx=0.,
@@ -52,6 +52,10 @@ def simulate(args):
     if not np.isscalar(args.scene_rise) and not scanning:
         raise ValueError("Variable physical rises require LiDAR")
     scene = dict(rise=args.scene_rise, run_m=args.scene_run, origin=args.scene_origin)
+    if args.solid:
+        if not scanning:
+            raise ValueError('Solid scene requires LiDAR')
+        scene['solid'] = True
     model = build_model(steps=args.steps, dt=PLANT_DT, **scene)
     motor = MotorResponse(model.nu, model.opt.timestep, timing.delay_ms, timing.tau_ms)
     data = mujoco.MjData(model)
@@ -344,6 +348,7 @@ def main():
     parser.add_argument('--height-bias', type=float, default=0., help="Perceived height error in metres")
     parser.add_argument('--bias-step', type=int, default=2)
     parser.add_argument('--refine-height', action='store_true', help="Use touchdown to refine tread heights")
+    parser.add_argument('--solid', action='store_true', help='Fill physical stairs down to ground (simulator only)')
     parser.add_argument('--scene-origin', type=float, default=0.)
     heights = parser.add_mutually_exclusive_group()
     heights.add_argument('--scene-rise', type=float, default=.20)

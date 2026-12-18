@@ -30,7 +30,7 @@ def tread_heights(steps, rise):
 
 
 def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None,
-                rise=.20, run_m=.20, origin=0., robot_only=False):
+                rise=.20, run_m=.20, origin=0., robot_only=False, solid=False):
     """Build the torque plant, or a planning scene from provider surface boxes.
 
     A supplied surface list is the sole source of collision geometry for the
@@ -80,10 +80,11 @@ def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None,
         terrain("ground", (origin + run / 2, 0, -.05), (2 + run / 2, 2, .05), ".30 .34 .37 1")
         for i in range(1, steps + 1):
             color = ".32 .58 .74 1" if i % 2 else ".44 .67 .80 1"
-            terrain(f"tread_{i:02}", (origin + (i - .5) * run_m, 0, heights[i-1] - .005),
-                    (run_m / 2, .4, .005), color)
+            half = heights[i-1]/2 if solid else .005
+            terrain(f"tread_{i:02}", (origin + (i - .5) * run_m, 0, heights[i-1] - half),
+                    (run_m / 2, .4, half), color)
         if steps:
-            terrain("top_landing", (origin + run + 1, 0, heights[-1] - .005), (1., .4, .005), ".36 .67 .43 1")
+            terrain("top_landing", (origin + run + 1, 0, heights[-1] - half), (1., .4, half), ".36 .67 .43 1")
     else:
         if len(surfaces) not in (steps + 1, steps + 2):
             raise ValueError("Expected approach, one surface per step and optional landing")

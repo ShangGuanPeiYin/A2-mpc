@@ -102,10 +102,67 @@ def horizontal_bands(origin, points):
     return bands
 
 
+def solid_bands(origin, points):
+    """Find flat patches even when riser returns connect adjacent levels."""
+    from scipy.signal import find_peaks
+
+    pts = points[np.isfinite(points).all(axis=1)]
+    if len(pts) < 35:
+        return []
+    bands = []
+    z = pts[:, 2]
+    # Count points in sliding 9 mm windows, suppress peaks within 72 mm.
+    hist, edges = np.histogram(z, np.arange(z.min()-.02, z.max()+.02, .003))
+    counts = np.convolve(hist, [1, 1, 1], mode='same')
+    peaks, _ = find_peaks(counts, height=34, distance=24)
+    for j in peaks:
+        x, y, h = pts[abs(z-(edges[j]+.0015)) < .007].T
+        if len(x) < 35 or np.ptp(y) < .45:
+            continue
+        nose, end = np.quantile(x, [.005, .995])
+        if end-nose < .09:
+            continue
+        plane = h[(x > nose+.015) & (x < end-.015)]
+        if len(plane) < 15:
+            continue
+        height = np.median(plane)
+        if height >= origin[2]:
+            continue
+        # Refine the edge with returns on the front face below the patch.
+        edge = pts[(abs(pts[:, 0]-nose) < .012) & (z < height-.01) & (z > height-.08)]
+        if len(edge) > 15:
+            nose = np.median(edge[:, 0])
+        left, right = np.quantile(y, [.995, .005])
+        bands.append(Band(*map(float, (nose, end, left, right, height, 0.)),
+                          False, bool(np.diff(np.sort(x)).max() < .065)))
+    return bands
+
+
+def classify_riser(points, bands):
+    """Look for a vertical plane spanning the interior of the first rise."""
+    if len(bands) < 2:
+        raise RuntimeError('LiDAR: missing approach or stairs')
+    ground, tread = bands[:2]
+    x, y, z = points.T
+    rise = tread.z-ground.z
+    if rise <= .08:
+        raise RuntimeError('LiDAR: ambiguous first riser')
+    u = (z-ground.z)/rise
+    inside = ((abs(x-tread.x)<.014) & (y>tread.right) & (y<tread.left)
+              & (u>.20) & (u<.75))
+    counts = np.histogram(u[inside],bins=4,range=(.20,.75))[0]
+    if (counts>=5).sum()>=3 and np.ptp(y[inside])>.25:
+        return 'solid'
+    if inside.sum() < 5:
+        return 'open'
+    raise RuntimeError('LiDAR: ambiguous riser coverage')
+
+
 class StairMapper:
     """Accumulate observed treads. Never use an expected step count or invent an unseen step."""
 
     def __init__(self):
+        self.structure = None
         self.ground = None
         self.run = None
         self.thickness = None
@@ -153,20 +210,29 @@ class StairMapper:
         if band.below:
             self.undersides.add(sid)
         self.treads.append(Surface(sid, band.x, band.x+self.run, band.right,
-                                   band.left, z, self.thickness))
+                                   band.left, z, z-self.ground.z if self.structure == "solid" else self.thickness))
 
     def _platform(self, band):
         last = self.treads[-1]
         if (band.contiguous and band.end-last.xmin >= self.run+.66 and abs(band.x-last.xmin) < .035
                 and band.left > .26 and band.right < -.26):
             self.landing = Surface(last.id+1, last.xmax, band.end, band.right, band.left,
-                                   last.z, self.thickness)
+                                   last.z, last.thickness)
 
     def observe(self, t, origin, points):
         if self.last_time is not None and t <= self.last_time:
             raise ValueError('LiDAR scans must be time ordered')
         self.last_time = t
-        bands = horizontal_bands(origin, points)
+        candidates = None
+        if self.structure is None:
+            candidates = solid_bands(origin, points)
+            if len(candidates) < 2:
+                candidates = horizontal_bands(origin, points)
+            self.structure = classify_riser(points, candidates)
+        if self.structure == 'solid':
+            bands = candidates if candidates is not None else solid_bands(origin, points)
+        else:
+            bands = horizontal_bands(origin, points)
         initial = self.ground is None
         if initial:
             self._bootstrap(bands)
@@ -273,7 +339,7 @@ class LidarSession:
         detected = next((r['ready_s'] for r in self.maps if r['landing_seen']), None)
         if self.available is None or not self.available.landing_seen:
             detected = None
-        return dict(lidar_scans=len(self.log), lidar_maps=len(self.maps),
+        return dict(detected_structure=self.mapper.structure, lidar_scans=len(self.log), lidar_maps=len(self.maps),
                     initial_treads=self.maps[0]['steps'] if self.maps else 0,
                     observed_treads=len(self.mapper.treads),
                     platform_detected_s=detected,
