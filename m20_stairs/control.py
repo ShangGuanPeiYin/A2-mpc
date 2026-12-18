@@ -2,8 +2,8 @@
 
 Feet are wheel hub centers in world xyz. The four legs are ordered fl/fr/hl/hr.
 The body reference is a world position and body-to-world rotation. Linear and
-optional angular velocity are in world axes. The wheel motors hold their initial
-angles during stepping, so the tangential support wrench acts at a braked rim.
+optional angular velocity are in world axes. Roll references are relative to each
+wheel's initial angle. With no drive command the wheel holds that angle.
 """
 
 import mujoco

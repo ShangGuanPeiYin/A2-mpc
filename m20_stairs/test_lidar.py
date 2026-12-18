@@ -129,7 +129,9 @@ class MeasurementTests(unittest.TestCase):
             self.assertLess(result["stop_speed"], 0.02)
             if cmd.shape[1] == 3:
                 self.assertAlmostEqual(result["end_yaw_deg"], np.degrees(-0.48), delta=1.0)
-            if FlatPlan(cmd).roll:
+                # Right turn in place: left and right wheels counter-rotate.
+                self.assertTrue(np.all(log[-1, 11:24:4] * [-1, 1, -1, 1] > 1.5))
+            elif FlatPlan(cmd).roll:
                 self.assertTrue(np.all(log[-1, 11:24:4] < -1.5))
 
     def test_no_scene_provider(self):

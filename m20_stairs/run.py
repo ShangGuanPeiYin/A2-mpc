@@ -12,7 +12,7 @@ from a2_stairs.motor import MotorResponse
 from .sensing import Predictor, planning_model
 from a2_stairs.evaluation import DiagonalSwing
 from .model import build_model, initialize
-from .planner import Planner, Reverse, Crawl
+from .planner import Planner, Reverse, Crawl, Hybrid
 from .descent_lidar import DownSession, mounts
 from .control import Controller
 
@@ -33,9 +33,12 @@ def simulate(
     tau_ms=5.0,
     down=False,
     crawl=False,
+    hybrid=False,
 ):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
+    if hybrid and (down or crawl):
+        raise ValueError("Hybrid is an ascent mode")
     if crawl and not down:
         raise ValueError("Crawl is a descent mode")
     heights = np.broadcast_to(rise, (steps,)).tolist()
@@ -82,6 +85,7 @@ def simulate(
     control = Controller(robot)
     samples, positions, contacts = [], [], []
     load_log = []
+    wheel_log = []
     peak_roll = 0.0
     entry_x = stable = None
     reason = "timeout"
@@ -103,13 +107,13 @@ def simulate(
         rise=heights,
         solid=solid,
         down=down,
-        gait="crawl" if crawl else "trot",
+        gait="hybrid" if hybrid else "crawl" if crawl else "trot",
         scan=vars(config) if not down else dict(mounts=[p for p, _ in mounts()], period=0.1, seed=seed),
         map_delay_ms=220.0,
         motor_delay_ms=delay_ms,
         motor_tau_ms=tau_ms,
         feedback_ms=2.0,
-        wheel_mode="joint_angle_hold",
+        wheel_mode="tread_roll" if hybrid else "joint_angle_hold",
         platform_walk_target_m=None if down else Planner.platform_walk_distance,
     )
     (out / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
@@ -120,7 +124,7 @@ def simulate(
                 terrain = current
                 geometry = planning_model(terrain)
                 if plan is None:
-                    plan = (Crawl if crawl else Reverse if down else Planner)(
+                    plan = (Crawl if crawl else Reverse if down else Hybrid if hybrid else Planner)(
                         terrain, centers, base, model=geometry
                     )
                 else:
@@ -171,7 +175,10 @@ def simulate(
             if active is not None and (not pair or active.identifier != ref.phase_id):
                 row = active.result(True)
                 transfers.append(row)
-                if not row["passed"]:
+                # A rolling wheel may have already advanced to its goal before lift.
+                # Keep the strict swing audit, but do not let an evaluation result
+                # terminate hybrid physics before we can observe the actual outcome.
+                if not hybrid and not row["passed"]:
                     raise RuntimeError(f"unverified diagonal transfer {active.identifier}")
                 active = None
             if len(pair) == 2:
@@ -207,6 +214,19 @@ def simulate(
             if not np.isfinite(d.ctrl).all():
                 raise RuntimeError("nonfinite torque")
             np.maximum(max_torque, abs(d.ctrl), out=max_torque)
+            if hybrid:
+                wheel_log.append(
+                    np.stack(
+                        (
+                            ref.wheel_speed,
+                            d.qvel[control.dofs[:, -1]],
+                            d.ctrl[control.motors[:, -1]],
+                            loads,
+                            ids,
+                            d.xpos[wheels, 0],
+                        )
+                    )
+                )
             mujoco.mj_step(m, d)
             mujoco.mj_forward(m, d)
     except RuntimeError as err:
@@ -224,6 +244,33 @@ def simulate(
         highest_surface=reached,
         platform_forward_m=None if entry_x is None else float(d.qpos[0] - entry_x),
     )
+    if hybrid:
+        result["reached_and_stopped"] = result["success"]
+        result["unverified_transfers"] = [r["pair_id"] for r in transfers if not r["passed"]]
+        if result["success"] and result["unverified_transfers"]:
+            result["success"] = False
+            result["reason"] = "summit with unverified diagonal transfers"
+    if wheel_log:
+        target, speed, torque, load, sid, x = np.asarray(wheel_log).transpose(1, 0, 2)
+        np.savez_compressed(
+            out / "wheels.npz",
+            target=target,
+            speed=speed,
+            torque=torque,
+            load=load,
+            surface=sid,
+            hub_x=x,
+        )
+        # Score actual loaded rolling on stairs only, excluding the approach and platform.
+        active_roll = (target < -0.05) & (load > 5.0) & (sid > 0) & (sid <= steps)
+        dt = m.opt.timestep
+        work = np.maximum(0.0, speed * torque)
+        result.update(
+            tread_wheel_rad=(-dt * (speed * active_roll).sum(axis=0)).tolist(),
+            tread_drive_work_j=(dt * (work * active_roll).sum(axis=0)).tolist(),
+            tread_drive_seconds=(dt * active_roll.sum(axis=0)).tolist(),
+            tread_hub_advance_m=(np.diff(x, axis=0) * active_roll[:-1]).sum(axis=0).tolist(),
+        )
     np.savez_compressed(
         out / "replay.npz",
         time=samples,
@@ -246,7 +293,7 @@ if __name__ == "__main__":
     parser.add_argument("--dx", type=float, default=0.0)
     parser.add_argument("--dy", type=float, default=0.0)
     parser.add_argument("--yaw-deg", type=float, default=0.0)
-    parser.add_argument("--gait", choices=("trot", "crawl"), default="trot")
+    parser.add_argument("--gait", choices=("trot", "crawl", "hybrid"), default="trot")
     parser.add_argument("--down", action="store_true")
     parser.add_argument("--solid", action="store_true")
     parser.add_argument("--record", action="store_true")
@@ -279,6 +326,7 @@ if __name__ == "__main__":
             tau_ms=args.motor_tau_ms,
             down=args.down,
             crawl=args.gait == "crawl",
+            hybrid=args.gait == "hybrid",
         )
         else 1
     )

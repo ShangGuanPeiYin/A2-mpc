@@ -1,4 +1,4 @@
-"""Contact-gated diagonal stair transfers for the M20's four braked wheels."""
+"""Contact-gated stair transfers and rolling for four independently driven M20 wheels."""
 
 from itertools import product
 
@@ -366,3 +366,134 @@ class Crawl(Reverse):
                 self.base_to, self.rpy_to = table[0], rpy
                 return
         raise RuntimeError("No feasible single-wheel landing")
+
+
+class Hybrid(Planner):
+    """Drive on the flats and roll each loaded hub within the confirmed tread before lift."""
+
+    # Per-shift roll limits, in meters. Only advance as far as the next
+    # swing clearance permits. The joint reference keeps its accumulated
+    # angle across shifts, including while the leg is in the air.
+    stride = 0.015
+    approach = 0.025
+    top = 0.035
+    limit = 0.065
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.total = np.zeros(4)
+        self.advance = np.zeros(4)
+
+    def _hind_limit(self, sid):
+        # Leave knee clearance as the trunk pitches into or out of a steep section.
+        if 0 < sid < self.stairs.steps:
+            lo, step, hi = self.stairs.surfaces[sid - 1 : sid + 2]
+            entering = step.z - lo.z < 0.21
+            leaving = sid + 2 <= self.stairs.steps and self.stairs.surfaces[sid + 2].z - hi.z < 0.21
+            if hi.z - step.z > 0.21 and (entering or leaving):
+                return 0.047
+        return None
+
+    def _placements(self, station_index, pair, feet, ids):
+        goals, surfaces = super()._placements(station_index, pair, feet, ids)
+        for leg in pair:
+            sid = surfaces[leg]
+            limit = self._hind_limit(sid)
+            if leg >= 2 and limit is not None:
+                goals[leg, 0] = min(goals[leg, 0], self.stairs.surfaces[sid].xmin + limit)
+        return goals, surfaces
+
+    def _begin(self, t, measured):
+        self.total += self.advance
+        self.advance.fill(0)
+        if self.phase == "settle":
+            clearance = self.stairs.surfaces[1].xmin - measured[:, 0].max() - 0.28
+            if clearance > 0.05:
+                self._drive(t, measured, min(clearance, 0.4), "approach")
+                return
+        if self.stairs.landing_seen and np.all(self.surface_ids == self.stairs.steps + 1):
+            distance = self.platform_walk_distance + 0.08
+            if measured[:, 0].max() + distance + 0.10 > self.stairs.surfaces[-1].xmax:
+                raise RuntimeError("LiDAR: insufficient visible length for platform drive")
+            self._drive(t, measured, distance, "platform")
+            return
+        for i, sid in enumerate(self.surface_ids):
+            s = self.stairs.surfaces[sid]
+            if sid == 0:
+                dx = min(self.approach, s.xmax - self.radius - 0.045 - measured[i, 0])
+            elif sid > self.stairs.steps:
+                dx = min(self.top, s.xmax - 0.1 - measured[i, 0])
+            else:
+                limit = self._hind_limit(sid) if i >= 2 else None
+                dx = min(
+                    self.stride,
+                    s.xmin + (limit or self.limit) - measured[i, 0],
+                    s.xmax - self.radius - 0.03 - measured[i, 0],
+                )
+            self.advance[i] = max(0.0, dx)
+        end = measured.copy()
+        end[:, 0] += self.advance
+        # Check the subsequent swing from the post-roll hub positions.
+        super()._begin(t, end)
+
+    def _drive(self, t, measured, distance, phase):
+        self.phase, self.start, self.pair = phase, t, ()
+        self.feet = self.goals = measured.copy()
+        self.base_from, self.rpy_from = self.base.copy(), self.rpy.copy()
+        self.base_to, self.rpy_to = (
+            self._pose(measured, measured, -1)
+            if phase == "platform"
+            else (self.base.copy(), self.rpy.copy())
+        )
+        self.distance = distance
+        # Quintic blend has a peak normalized speed of 1.875.
+        self.duration = distance * 1.875 / 0.32
+
+    def _roll(self, ref, elapsed):
+        u = np.clip(
+            (elapsed + np.arange(self.horizon) * self.preview_dt - self.shift_time) / self.duration,
+            0,
+            1,
+        )
+        s = u**3 * (10 + u * (6 * u - 15))
+        v = 30 * u**2 * (1 - u) ** 2
+        dx = self.distance * s
+        vel = self.distance * v / self.duration
+        ref.base_pos = ref.base_pos.copy()
+        ref.base_pos[0] += dx[0]
+        ref.base_vel[0] += vel[0]
+        ref.feet[:, 0] += dx[0]
+        ref.foot_vel[:, 0] += vel[0]
+        ref.foot_acc[:, 0] += (
+            self.distance * (60 * u[0] * (1 - u[0]) * (1 - 2 * u[0])) / self.duration**2
+        )
+        ref.preview_feet[:, :, 0] += dx[:, None]
+        ref.preview_base_pos[:, 0] += dx
+        ref.preview_base_vel[:, 0] += vel
+        ref.wheel_angle = -(self.total + dx[0]) / self.radius
+        ref.wheel_speed = np.full(4, -vel[0] / self.radius)
+        ref.done = self.phase == "platform" and u[0] >= 1.0
+        return ref
+
+    def update(self, time, feet, base_pos, support_ids):
+        if self.phase == "approach" and time - self.start >= self.duration + self.shift_time:
+            if not np.all(np.asarray(support_ids) == 0):
+                raise RuntimeError("Missing wheel support after approach")
+            self.total += self.distance
+            self.base[0] += self.distance
+            self._begin(time, feet)
+        ref = super().update(time, feet, base_pos, support_ids)
+        if self.phase in ("approach", "platform"):
+            return self._roll(ref, time - self.start)
+        s, d, a = 1.0, 0.0, 0.0
+        if self.phase == "shift":
+            s, d, a = blend((time - self.start) / self.shift_time)
+            ref.feet[:, 0] -= (1 - s) * self.advance
+            ref.foot_vel[:, 0] = self.advance * d / self.shift_time
+            ref.foot_acc[:, 0] = self.advance * a / self.shift_time**2
+            t = (time - self.start + np.arange(self.horizon) * self.preview_dt) / self.shift_time
+            t = np.clip(t, 0.0, 1.0)
+            ref.preview_feet[:, :, 0] -= (1 - t**3 * (10 + t * (6 * t - 15)))[:, None] * self.advance
+        ref.wheel_angle = -(self.total + s * self.advance) / self.radius
+        ref.wheel_speed = -d * self.advance / (self.shift_time * self.radius)
+        return ref

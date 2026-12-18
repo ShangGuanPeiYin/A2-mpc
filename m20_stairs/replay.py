@@ -8,10 +8,28 @@ import subprocess
 os.environ.setdefault("MUJOCO_GL", "egl")
 import mujoco
 import numpy as np
-from .model import build_model
+from .model import build_model, LEGS, WHEEL_HALF_WIDTH
 
 
-def render(trial, output, fps=30):
+def mark_wheels(scene, data, bodies):
+    """Paint one radial stripe on each outer wheel face in the replay only."""
+    for i, body in enumerate(bodies):
+        rot = data.xmat[body].reshape(3, 3)
+        y = (WHEEL_HALF_WIDTH + 0.004) * (1 if i % 2 == 0 else -1)
+        center = data.xpos[body] + rot @ [0.0, y, 0.052]
+        geom = scene.geoms[scene.ngeom]
+        mujoco.mjv_initGeom(
+            geom,
+            mujoco.mjtGeom.mjGEOM_BOX,
+            np.array([0.006, 0.002, 0.029]),
+            center,
+            rot.ravel(),
+            np.array([1.0, 0.59, 0.05, 1.0], dtype=np.float32),
+        )
+        scene.ngeom += 1
+
+
+def render(trial, output, fps=30, stripes=False):
     with np.load(trial if trial.is_file() else trial / "replay.npz") as rec:
         m = build_model(
             steps=int(rec["steps"]), rise=rec.get("rise", 0.2), solid=bool(rec.get("solid", False))
@@ -20,10 +38,21 @@ def render(trial, output, fps=30):
         m.vis.quality.offsamples = 1
         m.vis.headlight.ambient[:] = [0.45, 0.45, 0.45]
         times, poses = rec["time"], rec["qpos"]
+    if trial.is_file():
+        m.vis.headlight.ambient[:] = 0.28
+        m.vis.headlight.diffuse[:] = 0.34
+        m.vis.headlight.specular[:] = 0.12
+        m.light_diffuse[:] = 0.44
+        m.light_specular[:] = 0.1
+        # Frame the whole flat path without tracking away in-place drift.
+        xy = poses[:, :2]
+        center = (xy.max(axis=0) + xy.min(axis=0)) / 2
+        span = np.ptp(xy, axis=0)
     options = mujoco.MjvOption()
     options.geomgroup[1] = options.geomgroup[3] = 0
     options.sitegroup[:] = 0
     data = mujoco.MjData(m)
+    bodies = [m.body(leg + "_wheel").id for leg in LEGS]
     camera = mujoco.MjvCamera()
     camera.azimuth, camera.elevation, camera.distance = 90.0, -10.0, 2.4
     command = [
@@ -63,12 +92,14 @@ def render(trial, output, fps=30):
             data.qpos[:] = poses[idx]
             mujoco.mj_forward(m, data)
             if trial.is_file():
-                camera.lookat[:] = [0.0, 0.0, 0.25]
-                camera.distance = 3.3
-                camera.elevation = -72.0
+                camera.lookat[:] = [*center, 0.25]
+                camera.distance = 1.65 + 1.23 * max(span[1], span[0] * 0.565)
+                camera.elevation = -60.0
             else:
                 camera.lookat[:] = data.qpos[:3]
             renderer.update_scene(data, camera=camera, scene_option=options)
+            if stripes:
+                mark_wheels(renderer.scene, data, bodies)
             proc.stdin.write(renderer.render().tobytes())
         proc.stdin.close()
         if proc.wait():
@@ -80,10 +111,12 @@ if __name__ == "__main__":
     parser.add_argument("trial", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--fps", choices=(15, 30), type=int, default=30)
+    parser.add_argument("--stripes", action="store_true", help="Mark wheel rotation in orange")
     args = parser.parse_args()
     render(
         args.trial,
         args.out
         or (args.trial.with_suffix(".mp4") if args.trial.is_file() else args.trial / "replay.mp4"),
         args.fps,
+        args.stripes,
     )

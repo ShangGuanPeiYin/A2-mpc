@@ -23,7 +23,7 @@ def rotation(yaw):
 class FlatPlan:
     """Interpolate velocity between half-strides and place diagonal pairs in turn."""
 
-    def __init__(self, commands):
+    def __init__(self, commands, drive="auto"):
         v = np.asarray(commands, float)
         if (
             v.ndim != 2
@@ -35,7 +35,17 @@ class FlatPlan:
         rates = v[:, 2] if v.shape[1] == 3 else np.zeros(len(v))
         if np.any(abs(rates) > 0.5):
             raise ValueError("Yaw rate must be within ±0.5 rad/s")
-        self.roll = not np.any(v[:, 1]) and not np.any(rates)
+        if drive not in ("auto", "step", "differential"):
+            raise ValueError("Unknown flat drive mode")
+        lateral = np.any(v[:, 1])
+        if drive == "differential" and lateral:
+            raise ValueError("Fixed axles cannot track lateral commands in differential drive")
+        self.roll = drive != "step" and not lateral
+        self.differential = self.roll and (drive == "differential" or np.any(rates))
+        self.home = HOME.copy()
+        if self.differential:
+            # Start in a compact stance to reduce lateral scrub at the fixed axles.
+            self.home[:, 0] = np.sign(HOME[:, 0]) * 0.14
         self.w = np.pad(rates, (2, 5))
         self.yaw = np.r_[0.0, np.cumsum((self.w[:-1] + self.w[1:]) * STEP / 2)]
         # Rotate body-frame commands at half-step boundaries before integration.
@@ -44,7 +54,9 @@ class FlatPlan:
         self.xy = np.vstack(([0, 0], np.cumsum((self.v[:-1] + self.v[1:]) * STEP / 2, axis=0)))
         self.feet = np.zeros((len(self.v), 4, 3))
         self.feet[:, :, 2] = WHEEL_RADIUS
-        self.feet[0, :, :2] = HOME
+        self.feet[0, :, :2] = self.home
+        if self.roll:
+            return
         for i in range(len(self.v) - 1):
             self.feet[i + 1] = self.feet[i]
             if i and (np.any(self.v[i - 1 : i + 2]) or np.any(self.w[i - 1 : i + 2])):
@@ -61,11 +73,16 @@ class FlatPlan:
         xy = self.xy[i] + STEP * (u * self.v[i] + 0.5 * u * u * dv)
         vel = self.v[i] + u * dv
         if self.roll:
-            feet = np.column_stack((HOME + xy, np.full(4, WHEEL_RADIUS)))
+            rate = self.w[i] + u * (self.w[i + 1] - self.w[i])
+            yaw = self.yaw[i] + 0.5 * STEP * u * (self.w[i] + rate)
+            arms = self.home @ rotation(yaw)[:2, :2].T
+            feet = np.column_stack((arms + xy, np.full(4, WHEEL_RADIUS)))
+            speed = np.tile(np.r_[vel, 0.0], (4, 1))
+            speed[:, :2] += rate * arms[:, ::-1] * [-1, 1]
             return (
                 feet,
                 np.ones(4, bool),
-                np.tile(np.r_[vel, 0.0], (4, 1)),
+                speed,
                 np.zeros((4, 3)),
                 np.r_[xy, 0.48],
                 np.r_[vel, 0.0],
@@ -109,14 +126,40 @@ class FlatPlan:
             -1,
             0,
         )
-        if self.roll:
+        if self.roll and not self.differential:
             ref.wheel_angle = -pos[0] / WHEEL_RADIUS
             ref.wheel_speed = -vel[0] / WHEEL_RADIUS
         return ref
 
 
-def simulate(commands):
-    plan = FlatPlan(commands)
+class DifferentialController(Controller):
+    """MPC/WBC support with leg impedance and a speed servo for each wheel."""
+
+    def compute(self, data, ref):
+        rot = data.xmat[self.base].reshape(3, 3)
+        heading_error = (rot.T @ ref.base_rot)[1, 0]
+        yaw_rate = ref.base_vel[5] + 13 * heading_error
+        forward = ref.base_rot[:, 0] @ ref.base_vel[:3]
+        forward += 4 * ((ref.base_pos - data.qpos[:3]) @ rot[:, 0])
+        # An effective track width accounts for scrub. Wheel axes point along -Y.
+        target = -(forward - HOME[:, 1] * 1.5 * yaw_rate) / WHEEL_RADIUS
+        if self.wheel_home is None:
+            self.leg_home = data.qpos[self.model.jnt_qposadr[self.joints[:, :3]]].copy()
+            ref.wheel_angle = np.zeros(4)
+        else:
+            ref.wheel_angle = data.qpos[self.wheel_pos] - self.wheel_home
+        ref.wheel_speed = target
+        tau = super().compute(data, ref)
+        wheel = self.motors[:, 3]
+        tau[wheel] = np.clip(3 * (target - data.qvel[self.dofs[:, 3]]), -10, 10)
+        leg = self.motors[:, :3]
+        angles = data.qpos[self.model.jnt_qposadr[self.joints[:, :3]]]
+        tau[leg] += 650 * (self.leg_home - angles) - 12 * data.qvel[self.dofs[:, :3]]
+        return np.clip(tau, *self.model.actuator_ctrlrange.T)
+
+
+def simulate(commands, drive="auto"):
+    plan = FlatPlan(commands, drive)
     if np.max(abs(plan.xy)) > 1.45:
         raise ValueError("Path exceeds the 4 m square simulation floor")
     model = build_model(steps=0, visuals=False)
@@ -126,8 +169,9 @@ def simulate(commands):
     state = mujoco.MjData(model)
     motor = MotorResponse(model.nu, dt, 4, 5)
     preview = Predictor(dt, 4, 5, model.actuator_ctrlrange[:, 1])
-    wbc = Controller(model)
+    wbc = (DifferentialController if plan.differential else Controller)(model)
     log = []
+    ground = model.geom("ground").id
     for k in range(round((len(plan.v) - 1) * STEP / dt)):
         state.qpos[:], state.qvel[:], _ = preview.predict(model, data.qpos, data.qvel, np.zeros(4))
         state.time = k * dt
@@ -137,7 +181,21 @@ def simulate(commands):
         data.ctrl[:] = motor.step(preview.command(tau))
         mujoco.mj_step(model, data)
         mujoco.mj_forward(model, data)
-        log.append(np.r_[data.time, data.qpos, data.qvel[:3], r.base_pos])
+        pairs = data.contact.geom
+        floor = np.any(pairs == ground, axis=1)
+        contacts = np.isin(wbc.wheels, pairs[floor].ravel())
+        log.append(
+            np.r_[
+                data.time,
+                data.qpos,
+                data.qvel[:3],
+                r.base_pos,
+                contacts,
+                data.qvel[wbc.dofs[:, 3]],
+                data.ctrl[wbc.motors[:, 3]],
+                data.qvel[5],
+            ]
+        )
         if data.qpos[2] < 0.32:
             raise RuntimeError(f"fell at {data.time}")
     return np.array(log)
@@ -167,6 +225,9 @@ def metrics(log):
         max_error_mm=1000 * err.max(),
         max_tilt_deg=abs(angles[:, :2]).max(),
         max_yaw_deg=abs(angles[:, 2]).max(),
+        four_contact_ratio=log[:, 30:34].all(axis=1).mean(),
+        wheel_rad=log[-1, 11:24:4].tolist(),
+        stop_yaw_rate=abs(log[-100:, 42]).max(),
         stop_speed=np.linalg.norm(log[-100:, 24:26], axis=1).max(),
     )
 
@@ -181,13 +242,17 @@ def main():
     parser.add_argument(
         "--yaw-rate", type=float, default=0.0, help="rad/s, positive left, negative right"
     )
+    parser.add_argument("--drive", choices=("auto", "step", "differential"), default="auto")
     parser.add_argument("--save")
     args = parser.parse_args()
     if not 0 < args.speed <= 0.25 or args.half_steps < 1:
         parser.error("Use speed in (0, 0.25] and positive half-steps")
     if not abs(args.yaw_rate) <= 0.5 or ("turn" in args.directions and not args.yaw_rate):
         parser.error("Use yaw rate within ±0.5 rad/s and nonzero for turn")
-    log = simulate(route(args.directions, args.speed, args.half_steps, args.yaw_rate))
+    commands = route(args.directions, args.speed, args.half_steps, args.yaw_rate)
+    if args.drive == "differential" and np.any(commands[:, 1]):
+        parser.error("Differential drive requires zero lateral velocity")
+    log = simulate(commands, args.drive)
     if args.save:
         np.savez_compressed(
             args.save,
@@ -197,6 +262,12 @@ def main():
             dt=0.002,
             model_path="",
             target=log[:, 27:30],
+            contact=log[:, 30:34],
+            wheel_rad_s=log[:, 34:38],
+            wheel_Nm=log[:, 38:42],
+            yaw_rate=log[:, 42],
+            commands=commands,
+            drive=args.drive,
         )
     print(json.dumps(metrics(log), indent=2))
 
