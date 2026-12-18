@@ -17,6 +17,8 @@ class Surface:
 class StairModel:
     surfaces: tuple
     steps: int
+    landing_seen: bool = True
+    run_m: float | None = None
 
     @classmethod
     def from_scene(cls, model, data, steps):

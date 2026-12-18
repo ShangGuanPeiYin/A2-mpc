@@ -1,4 +1,4 @@
-"""Deep Robotics M20 torque plant and open-riser MuJoCo test scene, SI units."""
+"""Deep Robotics M20 torque plant and MuJoCo test scene, SI units."""
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -72,7 +72,7 @@ def nominal_hubs(base_pos=(-1., 0., .49), yaw=0., surface_z=0.):
     return np.column_stack((xy + np.asarray(base_pos)[:2], np.full(4, surface_z + WHEEL_RADIUS)))
 
 
-def _terrain(world, steps, surfaces):
+def _terrain(world, steps, surfaces, rise, solid):
     def box(name, pos, size, color):
         ET.SubElement(world, "geom", name=name, type="box", contype="2", conaffinity="1",
                       pos=" ".join(map(str,pos)), size=" ".join(map(str,size)), rgba=color,
@@ -80,13 +80,19 @@ def _terrain(world, steps, surfaces):
     run = steps * .20
     if surfaces is None:
         box("ground", (run/2, 0, -.05), (2 + run/2, 2., .05), ".3 .34 .37 1")
+        heights = np.broadcast_to(np.asarray(rise, float), (steps,))
+        if not np.all(np.isfinite(heights) & (heights > 0)):
+            raise ValueError("Expected positive finite risers")
+        z = 0.
         for i in range(1, steps+1):
+            z += heights[i-1]
+            half = z/2 if solid else .005
             color = ".32 .58 .74 1" if i % 2 else ".44 .67 .80 1"
-            box(f"tread_{i:02}", ((i-.5)*.20, 0, i*.20-.005), (.10, .40, .005), color)
+            box(f"tread_{i:02}", ((i-.5)*.20, 0, z-half), (.10, .40, half), color)
         if steps:
-            box("top_landing", (run+1., 0, run-.005), (1., .40, .005), ".36 .67 .43 1")
+            box("top_landing", (run+1., 0, z-half), (1., .40, half), ".36 .67 .43 1")
         return
-    if len(surfaces) != (steps + 2 if steps else 1):
+    if len(surfaces) != steps+2 and not (steps==0 and len(surfaces)==1):
         raise ValueError("Expected ground, treads and top landing")
     for i, surf in enumerate(surfaces):
         size = np.array([surf.xmax-surf.xmin, surf.ymax-surf.ymin, surf.thickness])/2.
@@ -97,7 +103,7 @@ def _terrain(world, steps, surfaces):
         box(name, center, size, ".45 .64 .72 1")
 
 
-def build_model(steps=20, dt=.002, *, surfaces=None, model_path=None, visuals=True):
+def build_model(steps=20, dt=.002, *, surfaces=None, model_path=None, visuals=True, rise=.20, solid=False):
     """Build the OEM M20 with sixteen torque motors and physically rotating wheels.
 
     Pass reconstructed surfaces for a separate planning model; visuals=False
@@ -119,6 +125,7 @@ def build_model(steps=20, dt=.002, *, surfaces=None, model_path=None, visuals=Tr
     for body in world.iter("body"):
         name = body.get("name")
         for i, geom in enumerate(body.findall("geom[@class='collision']")):
+            geom.set("group", "3")
             geom.set("name", f"{name}_collision" if name.endswith("_wheel") else f"{name}_collision_{i}")
             geom.set("friction", f"{FRICTION} .005 .0001")
         if name in (f"{leg}_wheel" for leg in LEGS):
@@ -130,7 +137,7 @@ def build_model(steps=20, dt=.002, *, surfaces=None, model_path=None, visuals=Tr
         asset = root.find("asset")
         for mesh in asset.findall("mesh"):
             asset.remove(mesh)
-    _terrain(world, int(steps), surfaces)
+    _terrain(world, int(steps), surfaces, rise, solid)
     visual = root.find("visual")
     if visual is None:
         visual = ET.SubElement(root, "visual")

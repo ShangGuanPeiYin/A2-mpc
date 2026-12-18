@@ -3,4 +3,5 @@ numpy>=2.0,<3
 scipy>=1.13,<2
 osqp>=1.1,<2
 pin==4.1.0
+quadprog==0.1.14
 pillow>=9
