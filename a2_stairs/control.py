@@ -11,6 +11,7 @@ from .model import (
     LEGS,
     MAX_WEIGHT_SHARE,
     SUPPORT_MIN_N,
+    PREVIEW_MIN_N,
 )
 
 try:
@@ -28,7 +29,10 @@ class WholeBodyController:
     Inputs use world coordinates, R_WB and foot sphere centers.
     """
 
-    def __init__(self, model, dynamics="auto", *, mu=CONTROL_MU, joint_speeds=None):
+    def __init__(
+        self, model, dynamics="auto", *, mu=CONTROL_MU, joint_speeds=None, preview_min_n=PREVIEW_MIN_N
+    ):
+        self.preview_min_n = np.asarray(preview_min_n, dtype=float)
         self.joint_speeds = joint_speeds
         self.mu = mu
         self.model = model
@@ -197,7 +201,7 @@ class WholeBodyController:
         # lightly loaded foot while its diagonal partner is already airborne.
         floor = 22. if dynamic and np.ptp(foot_refs[:, 2]) < .10 else SUPPORT_MIN_N
         if self.joint_speeds is not None:
-            floor = np.where(legs<2, 37., 18.)
+            floor = self.preview_min_n[legs]
         b[30::6] = floor * weight
         b[31::6] = -MAX_WEIGHT_SHARE * self.normal_max * weight
         if self.joint_speeds is not None:

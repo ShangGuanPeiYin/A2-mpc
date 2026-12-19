@@ -5,7 +5,7 @@ import osqp
 from scipy import sparse
 from scipy.spatial.transform import Rotation
 
-from .model import CONTROL_MU, MAX_WEIGHT_SHARE, SUPPORT_MIN_N
+from .model import CONTROL_MU, MAX_WEIGHT_SHARE, SUPPORT_MIN_N, PREVIEW_MIN_N
 
 
 def skew(r):
@@ -119,7 +119,8 @@ class PreviewMPC(ForceMPC):
 
     dt = .06
 
-    def __init__(self, model, *, mu, horizon):
+    def __init__(self, model, *, mu, horizon, preview_min_n=PREVIEW_MIN_N):
+        self.preview_min_n = np.asarray(preview_min_n, dtype=float)
         self.horizon = horizon
         super().__init__(model, mu=mu)
         h = horizon
@@ -221,7 +222,7 @@ class PreviewMPC(ForceMPC):
         upper = np.zeros_like(lower)
         lower[:, :, 0] = SUPPORT_MIN_N*scale/100.
         if hasattr(ref, 'preview_joints'):
-            lower[:, :, 0] = scale*np.array([37.,37.,18.,18.])/100.
+            lower[:, :, 0] = scale*self.preview_min_n/100.
         upper[:, :, 0] = scale*caps/100.
         lo, hi = np.r_[rhs.ravel(), lower.ravel()], np.r_[rhs.ravel(), upper.ravel()]
         self.q[:12] = -.02**2*100.*self.forces.ravel()

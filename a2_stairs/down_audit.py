@@ -12,7 +12,7 @@ from .model import LEGS
 
 
 def replay(folder, expected):
-    mapper = DownMap()
+    mapper = DownMap(forward=expected.get("forward", False))
     with np.load(folder / "clouds.npz") as scans:
         stamps = sorted({int(name[1:].split("_")[0]) for name in scans.files})
         for k in stamps:
@@ -21,6 +21,8 @@ def replay(folder, expected):
         if len(expect) != len(mapper.events) or len(stamps) != expected["scans"]:
             raise ValueError(f"Cloud history length mismatch at {folder}")
         np.testing.assert_allclose(mapper.events, expect, rtol=0, atol=1e-5)
+        if expected.get("forward"):
+            np.testing.assert_allclose(mapper.extensions, expected["extensions"], rtol=0, atol=1e-5)
     return len(stamps)
 
 

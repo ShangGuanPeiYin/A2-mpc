@@ -1,10 +1,10 @@
-"""Run one dual-scanner reverse descent in MuJoCo."""
+"""Run one dual-scanner descent in MuJoCo."""
 
 import argparse, json
 from pathlib import Path
 import numpy as np
 import mujoco
-from .model import build_model, initialize, LEGS
+from .model import build_model, initialize, LEGS, CONTROL_MU, PREVIEW_MIN_N
 from .flat import HOME
 from .down_score import score
 from .evaluation import Evaluator
@@ -14,35 +14,48 @@ from .control import WholeBodyController
 from .mpc import PreviewMPC
 from .adaptive import speed_limits
 from .descent_lidar import Dual, DownMap
+from . import forward as head_first
 from .descent import Down, station, body, rolling
 
 
-def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=False, gait="crawl"):
+def simulate(
+    heights, solid, out, seed=42, verbose=False, dropout=None, record=False, gait=None, forward=False
+):
+    if gait is None:
+        gait = "step-trot" if forward else "crawl"
+    if forward and gait != "step-trot":
+        raise ValueError("Forward descent requires --gait step-trot")
     out = Path(out)
     out.mkdir(exist_ok=True, parents=True)
     scene = dict(steps=len(heights), solid=solid, rise=heights)
     m = build_model(**scene)
     d = mujoco.MjData(m)
-    base = np.array([0.2 * (len(heights) - 1) + 0.44, 0, sum(heights) + 0.43])
-    feet = np.column_stack((HOME + base[:2], np.full(4, sum(heights) + 0.032)))
-    initialize(m, d, base, np.eye(3), feet)
+    base = np.array([0.2 * (len(heights) - 1) + (0.54 if forward else 0.44), 0, sum(heights) + 0.43])
+    feet = np.column_stack(((-HOME if forward else HOME) + base[:2], np.full(4, sum(heights) + 0.032)))
+    initialize(m, d, base, np.diag([-1.0, -1.0, 1.0]) if forward else np.eye(3), feet)
     index = {m.geom(leg + "_foot_collision").id: i for i, leg in enumerate(LEGS)}
     robot = build_model(0, robot_only=True)
     state = mujoco.MjData(robot)
-    dual = Dual(seed)
-    mapper = DownMap()
+    dual = Dual(seed, forward)
+    mapper = DownMap(forward=forward)
     motor = MotorResponse(12, 0.002, 4, 5)
     fb = Feedback(1)
     predictor = TorquePreview(
         Timing("stress", 4, 5, 2, 220, True, 6, 5), 0.002, robot.actuator_ctrlrange[:, 1]
     )
-    mpc = PreviewMPC(robot, mu=0.32, horizon=12 if gait != "crawl" else 8)
-    wbc = WholeBodyController(robot, "mujoco", mu=0.32, joint_speeds=speed_limits(robot))
+    # In nose-down attitude the rear stance foot is prone to unloading.
+    # Apply the same support bounds to the preview and inverse dynamics.
+    preload = (37.0, 37.0, 35.0, 35.0) if forward else PREVIEW_MIN_N
+    mu = CONTROL_MU if forward else 0.32
+    mpc = PreviewMPC(robot, mu=mu, horizon=12 if gait != "crawl" else 8, preview_min_n=preload)
+    wbc = WholeBodyController(
+        robot, "mujoco", mu=mu, joint_speeds=speed_limits(robot), preview_min_n=preload
+    )
     previous = None
     n = 0
     plan = None
     ids = np.zeros(4, int)
-    pose = np.r_[base, 0.0, 0.0, 0.0]
+    pose = np.r_[base, 0.0, 0.0, np.pi if forward else 0.0]
     ev = Evaluator(m, d, out, save_replay=False)
     history = []
     frames = []
@@ -50,6 +63,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
     hold = None
     latest = -250
     # Static pre-roll, then run physics continuously with no state resets.
+    observed = None
     last = 0
     reason = "timeout"
     collision = None
@@ -67,17 +81,23 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
                 hold = "scan timeout"
             if k < 0:
                 continue
-            if len(mapper.levels) != last:
+            if len(mapper.levels) != last or (
+                forward and mapper.levels and mapper.levels[-1] != observed
+            ):
+                observed = mapper.levels[-1]
                 terrain = mapper.terrain()
                 geometry = build_model(terrain.steps, surfaces=terrain.surfaces)
                 last = len(mapper.levels)
                 if verbose:
-                    print("map", np.round(mapper.events[-1], 4))
+                    print("map", np.round([d.time, *observed], 4))
             if plan is None:
                 if not last or (n >= last and mapper.bottom is None):
                     raise RuntimeError("no lower band")
-                goal, target = station(terrain, n, mapper.bottom, continuous=gait == "trot")
-                if gait == "trot":
+                if forward:
+                    goal, target = head_first.station(terrain, n, mapper.bottom)
+                    plan = head_first.ForwardDown(terrain, feet, ids, pose, goal, target, mpc.horizon)
+                elif gait == "trot":
+                    goal, target = station(terrain, n, mapper.bottom, continuous=True)
                     plan = rolling(
                         terrain,
                         n,
@@ -92,6 +112,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
                         hold,
                     )
                 else:
+                    goal, target = station(terrain, n, mapper.bottom)
                     plan = Down(
                         terrain,
                         feet,
@@ -189,7 +210,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
                     if verbose:
                         print("end", n, collision, mpc.failures, np.round(loads), plan.delayed_ticks)
                     n += 1
-                    feet, ids, pose = goal, target, body(goal)
+                    feet, ids, pose = goal, target, head_first.body(goal) if forward else body(goal)
                     previous, plan = plan, None
     except RuntimeError as e:
         reason = str(e)
@@ -197,6 +218,9 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
         np.savetxt(out / "trace", log, fmt="%.4f")
     result = dict(
         reason=reason,
+        forward=forward,
+        mu=mu,
+        preview_min_n=preload,
         gait=gait,
         n=n,
         time=d.time,
@@ -205,9 +229,10 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
         scans=mapper.scans,
         mpc=mpc.failures,
         levels=mapper.events,
+        extensions=mapper.extensions,
         scene=scene,
     )
-    result.update(score(m, ev, history, reason))
+    result.update(score(m, ev, history, reason, forward=forward))
 
     np.save(out / "motion", np.array(frames))
     if record:
@@ -216,6 +241,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
     ev._events_file.close()
     result["completed"] = bool(
         result["bottom"]
+        and (not forward or (result["front_first"] and result["heading_downhill"]))
         and collision is None
         and mpc.failures == 0
         and result["min_support"] >= 2
@@ -229,7 +255,7 @@ def simulate(heights, solid, out, seed=42, verbose=False, dropout=None, record=F
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--gait", choices=("crawl", "trot", "step-trot"), default="crawl")
+    p.add_argument("--gait", choices=("crawl", "trot", "step-trot"))
     p.add_argument("--steps", type=int, default=3)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--rise", type=float)
@@ -238,7 +264,12 @@ if __name__ == "__main__":
     p.add_argument("--record", action="store_true")
     p.add_argument("--solid", action="store_true")
     p.add_argument("--out", default="test")
+    p.add_argument(
+        "--forward", action="store_true", help="Nose downhill with step-trot (default is reverse crawl)"
+    )
     a = p.parse_args()
+    if a.forward and a.gait not in (None, "step-trot"):
+        p.error("--forward supports only --gait step-trot")
     h = (
         [a.rise] * a.steps
         if a.rise
@@ -254,5 +285,6 @@ if __name__ == "__main__":
             dropout=a.dropout,
             record=a.record,
             gait=a.gait,
+            forward=a.forward,
         )
     )

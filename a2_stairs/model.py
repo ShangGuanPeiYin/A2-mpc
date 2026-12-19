@@ -14,6 +14,8 @@ FRICTION = .6
 # Use the same conservative diamond in the force planner and inverse dynamics.
 CONTROL_MU = .48
 SUPPORT_MIN_N = 14.
+# Minimum normal forces on fully loaded legs (FL, FR, RL, RR) with joint preview.
+PREVIEW_MIN_N = (37., 37., 18., 18.)
 MAX_WEIGHT_SHARE = .90
 
 

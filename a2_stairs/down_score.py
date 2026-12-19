@@ -6,7 +6,7 @@ from .model import FOOT_RADIUS
 from .adaptive import speed_limits
 
 
-def score(m, ev, log, reason):
+def score(m, ev, log, reason, *, forward=False):
     if len(log) < 2:
         return dict(bottom=False)
     q, v, feet, load, planned, command, actuator, rot = map(np.asarray, zip(*log))
@@ -38,9 +38,15 @@ def score(m, ev, log, reason):
             drift, float(np.linalg.norm((feet[:, leg, :2] - anchors)[mask], axis=1).max(initial=0.0))
         )
     crossings = []
+    front_first = len(ev.front_edges) > 0
     margin = np.inf
     for x, z in zip(ev.front_edges, ev.top_z):
         i, leg = np.nonzero((feet[1:, :, 0] < x) & (feet[:-1, :, 0] >= x))
+        if forward:
+            # Every foot crosses once and both front feet precede either hind foot.
+            front_first &= (
+                np.array_equal(np.sort(leg), np.arange(4)) and i[leg < 2].max() < i[leg >= 2].min()
+            )
         if len(i):
             a, b = feet[i, leg], feet[i + 1, leg]
             crossings.extend(
@@ -48,6 +54,8 @@ def score(m, ev, log, reason):
             )
         margin = min(margin, float(abs(feet[:, :, 0][on] - x).min(initial=np.inf)))
     rpy = Rotation.from_quat(q[:, [4, 5, 6, 3]]).as_euler("xyz", degrees=True)
+    if forward:
+        rpy[:, 2] = (rpy[:, 2] % 360) - 180
     speed = np.abs(v[:, 6:]) / speed_limits(m)
     bottom = bool(
         reason == "bottom"
@@ -59,6 +67,11 @@ def score(m, ev, log, reason):
     )
     return dict(
         bottom=bottom,
+        **(
+            dict(front_first=bool(front_first), heading_downhill=bool(np.all(abs(rpy[:, 2]) < 90)))
+            if forward
+            else {}
+        ),
         unplanned_s=float(0.002 * loss[start:].sum()),
         two_s=float(0.002 * (count[start:] == 2).sum()),
         min_support=int(count[start:].min()),

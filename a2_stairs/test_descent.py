@@ -141,3 +141,65 @@ class DescentTests(unittest.TestCase):
             self.assertFalse(result["bottom"])
             self.assertEqual(result["reason"], "hold: scan timeout")
             self.assertTrue(np.all(np.load(folder + "/loads.npz")["load"][-500:] > 1))
+
+
+class ForwardDescentTests(unittest.TestCase):
+    def test_two_frame_floor_extension(self):
+        from .forward import station as forward_station
+
+        mapper = DownMap(forward=True)
+        empty = np.empty((0, 3))
+
+        def plane(lo, hi, h):
+            x, y = np.meshgrid(np.linspace(lo, hi, 100), np.linspace(-0.30, 0.30, 31))
+            return np.column_stack((x.ravel(), y.ravel(), np.full(x.size, h)))
+
+        def observe(points):
+            mapper.observe((points, empty), mapper.scans * 0.1)
+
+        for band in (plane(0, 1, 0.30), plane(-0.20, -0.02, 0.15)):
+            observe(band)
+            observe(band)
+        self.assertEqual(len(mapper.levels), 2)
+        feet, ids = forward_station(mapper.terrain(), 1, None)
+        np.testing.assert_array_equal(ids, [1, 1, 0, 0])
+        self.assertTrue(np.all(feet[:2, 0] < 0))
+        self.assertLess(feet[0, 1], feet[1, 1])
+        # One broad scan, a missing scan and a one-sided return cannot
+        # retroactively turn a normal tread into a landing.
+        wide = plane(-0.80, -0.02, 0.15)
+        for frame in [wide, empty, wide[wide[:, 1] > 0], wide]:
+            observe(frame)
+            self.assertIsNone(mapper.bottom)
+        observe(wide)
+        self.assertEqual(mapper.bottom, 1)
+        self.assertLess(mapper.levels[-1][0], -0.70)
+        self.assertGreater(mapper.events[-1][1], -0.22)
+        self.assertEqual(len(mapper.extensions), 1)
+        forward_station(mapper.terrain(), 3, mapper.bottom)
+
+    def test_forward_closed_loop(self):
+        for solid in [True, False]:
+            with self.subTest(solid=solid), tempfile.TemporaryDirectory() as folder:
+                s = simulate([0.15, 0.14, 0.12, 0.16], solid, folder, forward=True)
+                self.assertTrue(s["completed"], s)
+                self.assertTrue(s["front_first"] and s["heading_downhill"])
+                self.assertEqual(s["min_support"], 2)
+                self.assertEqual(s["crossings"], 16)
+                self.assertLess(s["yaw"], 5.0)
+                self.assertIsNone(s["collision"])
+                with np.load(folder + "/loads.npz") as raw:
+                    x = raw["feet"][:, :, 0]
+                    for edge in np.arange(4) * 0.20:
+                        arrival = np.argmax(x < edge, axis=0)
+                        self.assertLess(arrival[:2].max(), arrival[2:].min())
+                    self.assertTrue(np.all(raw["load"][-1000:] >= 1.0))
+
+    def test_forward_scan_loss(self):
+        with tempfile.TemporaryDirectory() as folder:
+            s = simulate([0.15] * 5, False, folder, dropout=2.4, forward=True)
+            self.assertEqual(s["reason"], "hold: scan timeout")
+            self.assertFalse(s["completed"])
+            self.assertEqual(s["n"], 1)
+            with np.load(folder + "/loads.npz") as raw:
+                self.assertTrue((raw["load"][-500:] > 1).all())

@@ -1,4 +1,4 @@
-"""Replay the measured 50 Hz pose log at real speed, looking from -Y."""
+"""Replay the measured 50 Hz pose log at real speed, looking from the right."""
 
 import argparse
 import json
@@ -25,7 +25,8 @@ def render(folder, seed, preview=False):
     m.vis.quality.offsamples = 2
     m.vis.headlight.ambient[:] = [0.41, 0.42, 0.45]
     cam = mujoco.MjvCamera()
-    cam.azimuth = 90.0
+    forward = s.get("forward", False)
+    cam.azimuth = 270.0 if forward else 90.0
     cam.elevation = -7.0
     cam.distance = 2.14
     track = gaussian_filter1d(q[:, :3], 9, axis=0, mode="nearest")
@@ -98,6 +99,8 @@ def render(folder, seed, preview=False):
                 draw.rectangle((23, 17, 29, 43), fill=mint)
                 draw.text((44, 8), "A2   /   V5", font=name, fill="white")
                 title = f"{label}楼梯   ·   倒退下楼" if cn else label + "   /   REVERSE DESCENT"
+                if forward:
+                    title = f"{label}楼梯   ·   前向下楼" if cn else label + "   /   FORWARD DESCENT"
                 if trot:
                     title += "   /   Trot"
                     # Top view with the nose pointing right, as in the recording.
