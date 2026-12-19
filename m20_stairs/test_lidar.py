@@ -92,13 +92,13 @@ class MeasurementTests(unittest.TestCase):
             np.testing.assert_allclose(vel, 0.0, atol=1e-9)
             np.testing.assert_allclose(acc, 0.0, atol=1e-9)
 
-    def test_crawl_clearance_only_changes_on_steep_stairs(self):
+    def test_crawl_clearance_on_measured_steep_stairs(self):
         t = StairModel(
             (Surface(0, 0, 1, -0.4, 0.4, 0.23, 0.1), Surface(1, -0.2, 0, -0.4, 0.4, 0, 0.01)), 1
         )
         f = nominal_hubs((0.38, 0, 0.71), surface_z=0.23)
         p = Crawl(t, f, [0.38, 0, 0.71])
-        self.assertAlmostEqual(p.body_height, Planner.body_height)
+        self.assertAlmostEqual(p.body_height, 0.496)
         p.steep = True
         self.assertAlmostEqual(p.body_height, Planner.body_height + 0.025)
 

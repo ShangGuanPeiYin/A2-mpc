@@ -1,5 +1,6 @@
 """Contact-gated stair transfers and rolling for four independently driven M20 wheels."""
 
+from copy import copy
 from itertools import product
 
 import mujoco
@@ -246,6 +247,26 @@ class Reverse(Planner):
     swing_time = 0.34
     bottom = None
     steep = False
+    hold_rim = True
+    balance_waits = 0
+    max_lift_error = 0.0
+
+    def update(self, time, feet, base_pos, support_ids):
+        # A loaded diagonal alone does not guarantee balance. On a short
+        # descending stance, raising the other two wheels while the body is
+        # still far from its target can tip it sideways. Hold the end of the
+        # shift, preserving the existing contact check once tracking recovers.
+        if self.phase == "shift" and len(self.pair) == 2 and time - self.start >= self.shift_time:
+            drift = np.linalg.norm(base_pos[:2] - self.base_to[:2])
+            self.max_lift_error = max(self.max_lift_error, float(drift))
+            if drift > 0.065:
+                if time - self.start > self.shift_time + 0.55:
+                    raise RuntimeError("Unrecovered base drift before lift")
+                self.balance_waits += 1
+                time = self.start + self.shift_time - 1e-6
+        ref = super().update(time, feet, base_pos, support_ids)
+        ref.hold_rim = self.hold_rim
+        return ref
 
     def _pose(self, start, end, leg):
         body, angles = super()._pose(start, end, leg)
@@ -296,7 +317,11 @@ class Reverse(Planner):
                 offsets = (0.08, 0.046) if leg < 2 else (0.052, 0.028)
                 x = s.xmin + offsets[k % 2]
             else:
-                x = s.xmin + (0.076 if k % 2 == 0 else 0.04)
+                # Keep the leading (downhill) knee clear of the higher tread
+                # as the trunk pitches. The trailing wheels need extra room
+                # for downhill roll when the lower pair transfers.
+                offsets = (0.076, 0.04) if leg < 2 else (0.060, 0.03)
+                x = s.xmin + offsets[k % 2]
             if min(x - s.xmin, s.xmax - x) < 0.025:
                 raise RuntimeError("LiDAR: insufficient observed support")
             goals[leg] = (x, self.width if leg in (0, 2) else -self.width, s.z + self.radius)
@@ -313,59 +338,6 @@ class Reverse(Planner):
             self.base_to, self.rpy_to = self._pose(measured, measured, -1)
             return
         super()._begin(t, measured)
-
-
-class Crawl(Reverse):
-    """Single-wheel transfers, keeping the other three anchors loaded."""
-
-    balance_fraction = 0.0
-    order = (0, 3, 1, 2)
-    swing_time = 0.30
-    shift_time = 0.27
-    travel = -0.012
-
-    @property
-    def body_height(self):
-        # With three wheels planted the hips otherwise clip a steep edge.
-        return 0.507 if self.steep else Planner.body_height
-
-    def _begin(self, t, measured):
-        if self.bottom is not None and np.all(self.surface_ids == self.bottom):
-            return super()._begin(t, measured)
-        self.start = t
-        self.base_from, self.rpy_from = self.base.copy(), self.rpy.copy()
-        self.feet = measured.copy()
-        self.station = self.phase_id // 4 - 2
-        self.pair = (self.order[self.phase_id % 4],)
-        self.phase_id += 1
-        self.goals, self.goal_ids = self._placements(
-            self.station, self.pair, self.feet, self.surface_ids
-        )
-        self.phase = "shift"
-        self.landed[:] = False
-        self.touch_time[:] = np.nan
-        self.next_pair = (self.order[self.phase_id % 4],)
-        self.final_pair = self.bottom is not None and np.all(self.goal_ids == self.bottom)
-        self.next_goals, _ = self._placements(
-            self.phase_id // 4 - 2, self.next_pair, self.goals, self.goal_ids
-        )
-        self.next_base, self.next_rpy = self._pose(self.goals, self.next_goals, -1)
-        body, angles = self._pose(self.feet, self.goals, -1)
-        # Bias toward the support triangle without dragging the swing hub.
-        center = self.feet[[i for i in range(4) if i not in self.pair], :2].mean(0)
-        body[:2] += 0.35 * (center - body[:2])
-        for dx, dz, pitch in product(
-            (0.0, -0.03, 0.03, -0.06, 0.06, -0.09),
-            (0.0, 0.025, -0.025, 0.05, -0.05, -0.075),
-            (0.0, -0.1, 0.1, -0.2, 0.2),
-        ):
-            rpy = angles + [0.0, pitch, 0.0]
-            table = self._candidate(body + [dx, 0.0, dz], rpy)
-            if table is not None:
-                self.balance_path = table
-                self.base_to, self.rpy_to = table[0], rpy
-                return
-        raise RuntimeError("No feasible single-wheel landing")
 
 
 class Hybrid(Planner):
@@ -392,6 +364,10 @@ class Hybrid(Planner):
             leaving = sid + 2 <= self.stairs.steps and self.stairs.surfaces[sid + 2].z - hi.z < 0.21
             if hi.z - step.z > 0.21 and (entering or leaving):
                 return 0.047
+            if hi.z - step.z > 0.21:
+                # Use the same cap for the landing target and the subsequent
+                # loaded roll throughout sustained steep sections.
+                return self.limit
         return None
 
     def _placements(self, station_index, pair, feet, ids):
@@ -497,3 +473,181 @@ class Hybrid(Planner):
         ref.wheel_angle = -(self.total + s * self.advance) / self.radius
         ref.wheel_speed = -d * self.advance / (self.shift_time * self.radius)
         return ref
+
+
+class _Single(Planner):
+    """Preview two successive single-wheel transfers with three anchored wheels."""
+
+    order = (0, 3, 1, 2)
+    single = True
+    cycle_start = 0
+    weight_shift = 0.35
+    balance_fraction = 0.0
+    shift_time = 0.27
+    swing_time = 0.30
+    travel = 0.012
+
+    def _begin(self, t, measured):
+        if not self.single:
+            return super()._begin(t, measured)
+        index = (self.phase_id - self.cycle_start) % 4
+        self.start = t
+        self.base_from, self.rpy_from = self.base.copy(), self.rpy.copy()
+        self.feet = measured.copy()
+        if self.station is None:
+            first = self.stairs.surfaces[1]
+            spacing = (first.xmax - first.xmin) / 2
+            self.station = int(np.ceil((measured[:2, 0].max() + 0.03 - first.xmin) / spacing - 0.5))
+        elif self.phase_id and index == 0:
+            self.station += 1
+        self.pair = (self.order[index],)
+        self.phase_id += 1
+        self.goals, self.goal_ids = self._placements(
+            self.station, self.pair, self.feet, self.surface_ids
+        )
+        self.phase = "shift"
+        self.landed[:] = False
+        self.touch_time[:] = np.nan
+        self.next_pair = (self.order[(index + 1) % 4],)
+        self.final_pair = self._done(self.goal_ids)
+        self.next_goals, _ = self._placements(
+            self.station + (index == 3), self.next_pair, self.goals, self.goal_ids
+        )
+        self.next_base, self.next_rpy = self._pose(self.goals, self.next_goals, -1)
+        body, angles = self._pose(self.feet, self.goals, -1)
+        center = self.feet[[i for i in range(4) if i not in self.pair], :2].mean(0)
+        # Shift toward the centroid of the three-wheel support triangle.
+        body[:2] += self.weight_shift * (center - body[:2])
+        for dx, dz, pitch in product(
+            (0.0, -0.03, 0.03, -0.06, 0.06, -0.09),
+            (0.0, 0.025, -0.025, 0.05, -0.05, -0.075),
+            (0.0, -0.1, 0.1, -0.2, 0.2),
+        ):
+            rpy = angles + [0.0, pitch, 0.0]
+            table = self._candidate(body + [dx, 0.0, dz], rpy)
+            if table is not None:
+                self.balance_path = table
+                self.base_to, self.rpy_to = table[0], rpy
+                return
+        raise RuntimeError("No feasible single-wheel landing")
+
+
+class CrawlUp(Hybrid, _Single):
+    """Roll in from the floor and across the landing, lifting one wheel at a time."""
+
+    shift_time = 0.32
+    body_height = 0.488
+    # Limit fore/aft weight transfer to avoid extending the stance knee facing the step.
+    weight_shift = np.array([0.10, 0.32])
+
+    def set_map(self, terrain, model):
+        # Keep a 6 mm clearance buffer for legs and trunk in the private
+        # kinematic checks. The predictor must keep the measured map unchanged.
+        super().set_map(terrain, copy(model))
+        if self.check_model is not None:
+            m = self.check_model
+            m.geom_margin[~self.wheels & (m.geom_bodyid > 0)] = 0.006
+
+    def _hind_limit(self, sid):
+        # Keep the supporting rear knee clear while the other wheel lifts.
+        return 0.046 if 0 < sid < self.stairs.steps else None
+
+    def _done(self, ids):
+        return self.stairs.landing_seen and np.all(ids == self.stairs.steps + 1)
+
+
+class Crawl(Reverse, _Single):
+    """Reverse single-wheel transfers, with shorter shifts on sustained steep grades."""
+
+    hold_rim = False
+    travel = -0.012
+
+    @property
+    def body_height(self):
+        return 0.507 if self.steep else 0.496
+
+    @property
+    def shift_time(self):
+        return 0.27 if self.steep else 0.36
+
+    @property
+    def swing_time(self):
+        return 0.30 if self.steep else 0.34
+
+    def _placements(self, station_index, pair, feet, ids):
+        goals, surfaces = super()._placements(station_index, pair, feet, ids)
+        # The front (trailing) wheels roll downhill as support shifts to
+        # the rear. Reserve room for this motion at the edge of each tread.
+        if self.single and not self.steep:
+            offset = (0.082, 0.068)[(station_index - self.hind_stations) % 2]
+            for leg in pair:
+                sid = surfaces[leg]
+                if leg < 2 and sid > 0 and sid != self.bottom:
+                    goals[leg, 0] = self.stairs.surfaces[sid].xmin + offset
+        return goals, surfaces
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.station = -2
+
+    def _done(self, ids):
+        return self.bottom is not None and np.all(ids == self.bottom)
+
+
+class AdaptiveDown(Crawl):
+    """Change gait only after all four wheels finish a station on the measured map."""
+
+    single = False
+
+    @property
+    def hold_rim(self):
+        # Keep the same wheel objective across a mid-flight gait change.
+        # A sustained steep entry uses the Crawl brake calibration throughout.
+        return not self.steep
+
+    balance_fraction = Reverse.balance_fraction
+
+    @property
+    def body_height(self):
+        return super().body_height if self.single else Reverse.body_height
+
+    @property
+    def travel(self):
+        return -0.012 if self.single else Reverse.travel
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.changes = []
+        self.station = None
+
+    def _pose(self, start, end, leg):
+        body, rpy = super()._pose(start, end, leg)
+        # A high pair can appear halfway down a flight. Allow the lower
+        # hip to clear the edge in split stance. Steep entries already
+        # have their own body lift in Reverse._pose.
+        if self.single and not self.steep and start[2, 2] - start[3, 2] > 0.21:
+            body[2] += 0.010
+        return body, rpy
+
+    def _near_steep(self):
+        # Trigger at two adjacent confirmed drops of at least 22 cm. Keep the
+        # slower gait until the trailing axle is beyond the high pair.
+        z = np.array([s.z for s in self.stairs.surfaces])
+        high = -np.diff(z) >= 0.22
+        pairs = np.flatnonzero(high[:-1] & high[1:])
+        return bool(np.any((pairs + 2 > min(self.surface_ids)) & (pairs <= max(self.surface_ids) + 1)))
+
+    def _begin(self, t, measured):
+        if (
+            not self._done(self.surface_ids)
+            and (self.phase_id - self.cycle_start) % (4 if self.single else 2) == 0
+        ):
+            single = self._near_steep()
+            if single != self.single or not self.changes:
+                self.single = single
+                if single and self.station is None:
+                    self.station = -2
+                self.cycle_start = self.phase_id
+                self.changes.append([float(t), "crawl" if single else "trot"])
+                self.balance_fraction = 0.0 if single else Reverse.balance_fraction
+        super()._begin(t, measured)

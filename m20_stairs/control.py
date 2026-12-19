@@ -14,6 +14,7 @@ from scipy.spatial.transform import Rotation
 
 import quadprog
 from a2_stairs.mpc import skew
+from .model import WHEEL_RADIUS
 
 LEGS = ("fl", "fr", "hl", "hr")
 KINDS = ("hipx", "hipy", "knee", "wheel")
@@ -178,6 +179,22 @@ class Controller:
         self.last_forces = np.zeros((4, 3))
         self.mpc = ForceMPC(self)
 
+    def _hold_rim(self, data, ref):
+        """Cancel world-axis wheel spin from body, hip and knee motion in stance.
+
+        Encoder zero speed alone allows a planted wheel to roll off the nose.
+        Project the *whole* wheel angular velocity onto the measured joint axis.
+        A limited position correction brings the hub back toward its planned anchor.
+        """
+        axis = data.xaxis[self.joints[:, 3]]
+        spin = np.sum(data.cvel[self.bodies, :3] * axis, axis=1)
+        error = ref.feet - data.site_xpos[self.sites]
+        forward = np.cross(axis, [0.0, 0.0, -1.0])
+        distance = np.sum(error * forward, axis=1)
+        rate = data.qvel[self.dofs[:, 3]] - spin - 30.0 * np.clip(distance, -0.04, 0.04) / WHEEL_RADIUS
+        ref.wheel_speed = np.where(ref.stance, rate, 0.0)
+        ref.wheel_angle = data.qpos[self.wheel_pos] - self.wheel_home
+
     def compute(self, data, ref):
         m = self.model
         stance = np.asarray(ref.stance, dtype=bool)
@@ -191,6 +208,8 @@ class Controller:
         qdd[3:6] = 210 * error[[2, 0, 1], [1, 2, 0]] + 28 * (omega - data.qvel[3:6])
         if self.wheel_home is None:
             self.wheel_home = data.qpos[self.wheel_pos].copy()
+        if getattr(ref, "hold_rim", False):
+            self._hold_rim(data, ref)
         wheel_speed = getattr(ref, "wheel_speed", 0.0)
         wheel_goal = self.wheel_home + getattr(ref, "wheel_angle", 0.0)
         qdd[self.dofs[:, -1]] = 200 * (wheel_goal - data.qpos[self.wheel_pos]) + 30 * (

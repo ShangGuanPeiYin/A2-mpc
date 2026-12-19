@@ -13,9 +13,9 @@ def mounts():
 
 
 class Dual:
-    def __init__(self, seed):
+    def __init__(self, seed, flipped=False):
         self.scanners = []
-        for k, (p, r) in enumerate(mounts()):
+        for k, (p, r) in enumerate(mounts()[::-1] if flipped else mounts()):
             s = SimLidar(ScanConfig(mount=tuple(p), seed=seed + k))
             # Virtual fan about the forward or rearward sensor axis. Decimate for two 10 Hz scans.
             rays = s.beams.reshape(-1, 121, 3)[:: 2 if k else 5, :: 2 if k else 4].reshape(-1, 3)
@@ -125,8 +125,8 @@ class DownMap:
 
 
 class DownSession:
-    def __init__(self, seed, out, record):
-        self.dual = Dual(seed)
+    def __init__(self, seed, out, record, flipped=False):
+        self.dual = Dual(seed, flipped)
         self.mapper = DownMap()
         self.out = out
         self.record = record

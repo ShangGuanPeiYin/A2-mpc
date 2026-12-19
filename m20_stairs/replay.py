@@ -29,13 +29,37 @@ def mark_wheels(scene, data, bodies):
         scene.ngeom += 1
 
 
-def render(trial, output, fps=30, stripes=False):
+def mark_heading(scene, data):
+    """Show the measured nose direction above the body, even for tail-first travel."""
+    base = data.body("base_link")
+    origin = base.xpos
+    axes = base.xmat.reshape(3, 3)
+    arrow = scene.geoms[scene.ngeom]
+    mujoco.mjv_initGeom(
+        arrow,
+        mujoco.mjtGeom.mjGEOM_ARROW,
+        np.zeros(3),
+        np.zeros(3),
+        np.eye(3).ravel(),
+        np.array([0.2, 0.95, 0.94, 1.0], dtype=np.float32),
+    )
+    mujoco.mjv_connector(
+        arrow,
+        mujoco.mjtGeom.mjGEOM_ARROW,
+        0.012,
+        origin + axes @ [-0.14, 0.0, 0.22],
+        origin + axes @ [0.17, 0.0, 0.22],
+    )
+    scene.ngeom += 1
+
+
+def render(trial, output, fps=30, stripes=False, heading=False):
     with np.load(trial if trial.is_file() else trial / "replay.npz") as rec:
         m = build_model(
             steps=int(rec["steps"]), rise=rec.get("rise", 0.2), solid=bool(rec.get("solid", False))
         )
-        m.vis.quality.shadowsize = 512
-        m.vis.quality.offsamples = 1
+        m.vis.quality.shadowsize = 2048
+        m.vis.quality.offsamples = 2
         m.vis.headlight.ambient[:] = [0.45, 0.45, 0.45]
         times, poses = rec["time"], rec["qpos"]
     if trial.is_file():
@@ -100,6 +124,8 @@ def render(trial, output, fps=30, stripes=False):
             renderer.update_scene(data, camera=camera, scene_option=options)
             if stripes:
                 mark_wheels(renderer.scene, data, bodies)
+            if heading:
+                mark_heading(renderer.scene, data)
             proc.stdin.write(renderer.render().tobytes())
         proc.stdin.close()
         if proc.wait():
@@ -112,6 +138,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path)
     parser.add_argument("--fps", choices=(15, 30), type=int, default=30)
     parser.add_argument("--stripes", action="store_true", help="Mark wheel rotation in orange")
+    parser.add_argument("--heading", action="store_true", help="Mark measured body +X in cyan")
     args = parser.parse_args()
     render(
         args.trial,
@@ -119,4 +146,5 @@ if __name__ == "__main__":
         or (args.trial.with_suffix(".mp4") if args.trial.is_file() else args.trial / "replay.mp4"),
         args.fps,
         args.stripes,
+        args.heading,
     )
