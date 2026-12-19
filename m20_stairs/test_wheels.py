@@ -9,6 +9,7 @@ import numpy as np
 
 from .flat import FlatPlan, route, simulate, metrics
 from .run import simulate as climb
+from .model import nominal_hubs
 
 
 class WheelTests(unittest.TestCase):
@@ -22,12 +23,30 @@ class WheelTests(unittest.TestCase):
         with TemporaryDirectory() as folder, self.assertRaisesRegex(ValueError, "ascent"):
             climb(3, Path(folder), 30, down=True, hybrid=True)
 
+    def test_full_wheelbase_references(self):
+        home = nominal_hubs((0, 0, 0.48))
+        for direction in ("turn", "front", "back"):
+            plan = FlatPlan(route([direction], yaw_rate=0.4), drive="differential")
+            np.testing.assert_allclose(plan.feet[0], home)
+            for t in (0.6, 1.8, 3.6):
+                hubs, stance, _, _, center, _ = plan.sample(t)
+                self.assertTrue(stance.all())
+                # Rigid rotation must preserve all six hub separations.
+                delta = hubs - center
+                np.testing.assert_allclose(
+                    delta @ delta.T, (home - [0, 0, 0.48]) @ (home - [0, 0, 0.48]).T
+                )
+
     def test_differential(self):
         for direction, rate in (("turn", 0.4), ("front", -0.4)):
             cmds = route([direction], strides=5, yaw_rate=rate)
             plan = FlatPlan(cmds)
             self.assertTrue(plan.sample(0.72)[1].all())
             result = metrics(simulate(cmds))
+            # Both measured axle spacings must remain near the 628 mm stance.
+            self.assertGreater(result["min_wheelbase_m"], 0.61)
+            self.assertLess(result["max_wheelbase_m"], 0.65)
+            self.assertGreater(result["min_track_m"], 0.44)
             self.assertAlmostEqual(result["end_yaw_deg"], np.degrees(1.5 * rate), delta=1)
             self.assertLess(result["max_tilt_deg"], 3)
             self.assertLess(result["stop_yaw_rate"], 0.03)

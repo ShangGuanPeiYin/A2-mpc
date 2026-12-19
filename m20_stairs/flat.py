@@ -42,10 +42,8 @@ class FlatPlan:
             raise ValueError("Fixed axles cannot track lateral commands in differential drive")
         self.roll = drive != "step" and not lateral
         self.differential = self.roll and (drive == "differential" or np.any(rates))
+        # All flat modes share the nominal stance, including the full wheelbase.
         self.home = HOME.copy()
-        if self.differential:
-            # Start in a compact stance to reduce lateral scrub at the fixed axles.
-            self.home[:, 0] = np.sign(HOME[:, 0]) * 0.14
         self.w = np.pad(rates, (2, 5))
         self.yaw = np.r_[0.0, np.cumsum((self.w[:-1] + self.w[1:]) * STEP / 2)]
         # Rotate body-frame commands at half-step boundaries before integration.
@@ -135,14 +133,24 @@ class FlatPlan:
 class DifferentialController(Controller):
     """MPC/WBC support with leg impedance and a speed servo for each wheel."""
 
+    def __init__(self, model):
+        super().__init__(model)
+        self.filtered_rate = 0.0
+
     def compute(self, data, ref):
         rot = data.xmat[self.base].reshape(3, 3)
         heading_error = (rot.T @ ref.base_rot)[1, 0]
-        yaw_rate = ref.base_vel[5] + 13 * heading_error
+        offset = ref.base_pos - data.qpos[:3]
         forward = ref.base_rot[:, 0] @ ref.base_vel[:3]
-        forward += 4 * ((ref.base_pos - data.qpos[:3]) @ rot[:, 0])
-        # An effective track width accounts for scrub. Wheel axes point along -Y.
-        target = -(forward - HOME[:, 1] * 1.5 * yaw_rate) / WHEEL_RADIUS
+        # Filter the yaw response to short contact impulses at the 500 Hz control rate.
+        self.filtered_rate = 0.93 * self.filtered_rate + 0.07 * data.qvel[5]
+        yaw_rate = ref.base_vel[5] + 14 * heading_error
+        # Reverse lateral correction when backing up. No lateral command in a pivot.
+        yaw_rate += 1.5 * (ref.base_vel[5] - self.filtered_rate) + 120 * forward * (offset @ rot[:, 1])
+        forward += 4 * (offset @ rot[:, 0])
+        # Full wheelbase skid steering requires extra wheel speed to overcome scrub.
+        # This empirical multiplier affects the speed command only, never hub geometry.
+        target = -(forward - HOME[:, 1] * 4.0 * yaw_rate) / WHEEL_RADIUS
         if self.wheel_home is None:
             self.leg_home = data.qpos[self.model.jnt_qposadr[self.joints[:, :3]]].copy()
             ref.wheel_angle = np.zeros(4)
@@ -154,7 +162,7 @@ class DifferentialController(Controller):
         tau[wheel] = np.clip(3 * (target - data.qvel[self.dofs[:, 3]]), -10, 10)
         leg = self.motors[:, :3]
         angles = data.qpos[self.model.jnt_qposadr[self.joints[:, :3]]]
-        tau[leg] += 650 * (self.leg_home - angles) - 12 * data.qvel[self.dofs[:, :3]]
+        tau[leg] += 2000 * (self.leg_home - angles) - 20 * data.qvel[self.dofs[:, :3]]
         return np.clip(tau, *self.model.actuator_ctrlrange.T)
 
 
@@ -184,6 +192,10 @@ def simulate(commands, drive="auto"):
         pairs = data.contact.geom
         floor = np.any(pairs == ground, axis=1)
         contacts = np.isin(wbc.wheels, pairs[floor].ravel())
+        # Measure each side's axle spacing in the rotating chassis frame.
+        hubs = (data.xpos[wbc.bodies] - data.xpos[wbc.base]) @ data.xmat[wbc.base].reshape(3, 3)
+        wheelbase = hubs[:2, 0] - hubs[2:, 0]
+        track = hubs[::2, 1] - hubs[1::2, 1]
         log.append(
             np.r_[
                 data.time,
@@ -194,6 +206,8 @@ def simulate(commands, drive="auto"):
                 data.qvel[wbc.dofs[:, 3]],
                 data.ctrl[wbc.motors[:, 3]],
                 data.qvel[5],
+                wheelbase,
+                track,
             ]
         )
         if data.qpos[2] < 0.32:
@@ -225,6 +239,10 @@ def metrics(log):
         max_error_mm=1000 * err.max(),
         max_tilt_deg=abs(angles[:, :2]).max(),
         max_yaw_deg=abs(angles[:, 2]).max(),
+        min_wheelbase_m=log[:, 43:45].min(),
+        max_wheelbase_m=log[:, 43:45].max(),
+        min_track_m=log[:, 45:47].min(),
+        max_track_m=log[:, 45:47].max(),
         four_contact_ratio=log[:, 30:34].all(axis=1).mean(),
         wheel_rad=log[-1, 11:24:4].tolist(),
         stop_yaw_rate=abs(log[-100:, 42]).max(),
@@ -266,6 +284,8 @@ def main():
             wheel_rad_s=log[:, 34:38],
             wheel_Nm=log[:, 38:42],
             yaw_rate=log[:, 42],
+            wheelbase_m=log[:, 43:45],
+            track_m=log[:, 45:47],
             commands=commands,
             drive=args.drive,
         )
