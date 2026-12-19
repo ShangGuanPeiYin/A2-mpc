@@ -27,12 +27,12 @@ def mounts():
 
 
 class Dual:
-    def __init__(self, seed, forward=False):
+    def __init__(self, seed, forward=False, *, both_dense=False):
         self.scanners = []
         for k, (p, r) in enumerate(mounts()):
             s = SimLidar(ScanConfig(mount=tuple(p), seed=seed + k))
             # V4 virtual fan about link +z. Decimate for two 10 Hz scans.
-            dense = k == (0 if forward else 1)  # More rays in the direction of travel.
+            dense = both_dense or k == (0 if forward else 1)
             rays = s.beams.reshape(-1, 121, 3)[:: 2 if dense else 5, :: 2 if dense else 4].reshape(
                 -1, 3
             )
