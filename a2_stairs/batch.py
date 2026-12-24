@@ -11,9 +11,12 @@ from pathlib import Path
 import subprocess
 import sys
 
+from .run import add_controller_options
+from .validation import acceptance
+
 
 def run_case(inputs):
-    root, steps, resume, dx, dy, yaw = inputs
+    root, steps, resume, options, dx, dy, yaw = inputs
     label = f"x{dx:+.2f}_y{dy:+.2f}_yaw{yaw:+d}"
     out = root / label
     out.mkdir(exist_ok=resume)
@@ -24,7 +27,7 @@ def run_case(inputs):
         result = json.loads((out / "summary.json").read_text())
         return dict(case=label, dx_m=dx, dy_m=dy, yaw_deg=yaw, **result)
     cmd = [sys.executable, "-m", "a2_stairs.run", "--steps", str(steps),
-           "--dx", str(dx), "--dy", str(dy), "--yaw-deg", str(yaw), "--out", str(out)]
+           "--dx", str(dx), "--dy", str(dy), "--yaw-deg", str(yaw), "--out", str(out), *options]
     env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
     with (out / "run.log").open("w") as log:
         process = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
@@ -43,9 +46,12 @@ def main():
     p.add_argument("--jobs", type=int, default=1)
     p.add_argument("--out", required=True, type=Path, help="New output directory")
     p.add_argument("--resume", action="store_true", help="Resume interrupted cases with the same code and settings")
+    add_controller_options(p)
     args = p.parse_args()
-    if args.jobs < 1 or args.steps < 1:
-        p.error("steps and jobs must be positive")
+    if args.jobs < 1 or not 1 <= args.steps <= 20:
+        p.error("Expected 1..20 steps and at least one job")
+    if not .08 <= args.target_speed <= .30 or not 4 <= args.mpc_horizon <= 60:
+        p.error("Expected speed 0.08..0.30 m/s and 4..60 nodes")
     args.out.mkdir(parents=True, exist_ok=args.resume)
     with (args.out / ".batch.lock").open("a") as lock:
         try:
@@ -56,12 +62,30 @@ def main():
 
 
 def evaluate(args):
-    cases = [(args.out, args.steps, args.resume, *pose) for pose in itertools.product(
+    options = ["--controller", args.controller, "--gait", args.gait,
+               "--target-speed", str(args.target_speed), "--mpc-horizon", str(args.mpc_horizon),
+               "--gait-reference", str(args.gait_reference.resolve())]
+    if args.control_mu is not None:
+        options.extend(["--control-mu", str(args.control_mu)])
+    manifest = args.out / "options.json"
+    settings = dict(steps=args.steps, options=options)
+    if args.resume and manifest.exists() and json.loads(manifest.read_text()) != settings:
+        raise ValueError("Batch settings differ from previous run")
+    if args.resume and not manifest.exists() and any(args.out.glob("*/settings.json")):
+        if args.controller != "v2" or args.control_mu is not None:
+            raise ValueError("Cannot mix new controller settings with an unversioned batch")
+    manifest.write_text(json.dumps(settings, indent=2)+"\n")
+    cases = [(args.out, args.steps, args.resume, options, *pose) for pose in itertools.product(
         (0, -.10, .10), (0, -.05, .05), (0, -5, 5))]
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         results = list(pool.map(run_case, cases))
     passed = sum(r["success"] for r in results)
     summary = dict(passed=passed, total=len(cases), success_rate=passed / len(cases), cases=results)
+    check_speed = args.controller == "v3" and args.steps == 20 and args.target_speed >= .20
+    if check_speed:
+        for row in results:
+            row["accepted"] = acceptance(row)
+        summary["accepted"] = sum(r["accepted"] for r in results)
     (args.out / "batch.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
     fields = list(dict.fromkeys(k for row in results for k in row))
     with (args.out / "batch.csv").open("w", newline="") as f:
@@ -69,7 +93,9 @@ def evaluate(args):
         writer.writeheader()
         writer.writerows(results)
     print(f"{passed}/{len(cases)} reached the platform: {args.out / 'batch.csv'}")
-    return 0 if passed == len(cases) else 1
+    if check_speed:
+        print(f"{summary['accepted']}/{len(cases)} met the speed and stability limits")
+    return 0 if summary.get("accepted", passed) == len(cases) else 1
 
 
 if __name__ == "__main__":

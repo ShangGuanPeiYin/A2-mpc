@@ -11,6 +11,10 @@ JOINTS = ("hip", "thigh", "calf")
 FOOT_RADIUS = .032
 TORQUE_LIMIT = {"hip": 120., "thigh": 120., "calf": 180.}
 FRICTION = .6
+# Use the same conservative diamond in the force planner and inverse dynamics.
+CONTROL_MU = .48
+SUPPORT_MIN_N = 14.
+MAX_WEIGHT_SHARE = .90
 
 
 def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None):

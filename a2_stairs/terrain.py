@@ -1,5 +1,7 @@
 """Terrain-provider boundary. All coordinates in the simulation world frame."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+from .model import FOOT_RADIUS
 
 
 @dataclass(frozen=True)
@@ -46,3 +48,40 @@ class StairModel:
                         nearest, best = surface.id, dz
             ids.append(nearest)
         return ids
+
+
+class TouchdownHeightFilter:
+    """Refine a perceived tread from stable contact near a planned landing.
+
+    The signal is measured foot centre and load, never a simulator surface ID.
+    Outliers near edges, transient hits and implausible height jumps cannot
+    rewrite the map. The landing itself still needs normal contact confirmation.
+    """
+
+    def __init__(self):
+        self.candidate = None
+        self.since = 0.
+        self.initial_z = 0.
+        self.corrected = set()
+
+    def observe(self, time, stairs, leg, sid, target, center, load):
+        surface = stairs.surfaces[sid]
+        x, y, z = center
+        measured = float(z - FOOT_RADIUS)
+        margin = min(x - surface.xmin, surface.xmax - x, y - surface.ymin, surface.ymax - y)
+        valid = (0 < sid <= stairs.steps and sid not in self.corrected and load >= 1.
+                 and margin >= FOOT_RADIUS and abs(x-target[0]) < .025 and abs(y-target[1]) < .025
+                 and .006 < abs(measured-surface.z) < .025)
+        if not valid:
+            self.candidate = None
+            return stairs
+        if self.candidate != (leg, sid) or abs(measured-self.initial_z) > .0015:
+            self.candidate = (leg, sid)
+            self.since, self.initial_z = time, measured
+        if time-self.since < .012:
+            return stairs
+        surfaces = list(stairs.surfaces)
+        surfaces[sid] = replace(surface, z=measured)
+        self.corrected.add(sid)
+        self.candidate = None
+        return replace(stairs, surfaces=tuple(surfaces))
