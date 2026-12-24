@@ -1,0 +1,143 @@
+"""Optional V3 policy adapter. The model and sampling RNG belong to the caller."""
+import json
+import time
+
+import mujoco
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from .mpc import TuningFault
+from .validation import acceptance
+
+
+FRAME = 52
+OBS_DIM = 3*FRAME
+DECIMATION = 50
+LOG_LIMIT = np.log(1.25)
+
+
+def filtered_action(offset, raw):
+    target = LOG_LIMIT * np.tanh(raw)
+    updated = offset + np.clip(.5*(target-offset), -.08, .08)
+    return target, updated
+
+
+def foot_velocities(mpc, data):
+    velocities = np.empty((4, 3))
+    for leg, site in enumerate(mpc.sites):
+        mujoco.mj_jacSite(mpc.model, data, mpc.jac, None, site)
+        velocities[leg] = mpc.jac @ data.qvel
+    return velocities
+
+
+def frame(data, ref, force, mpc):
+    rotation = data.xmat[mpc.root].reshape(3, 3)
+    velocity = data.qvel[:3]
+    relative = (foot_velocities(mpc, data)-velocity) @ rotation
+    initial = not mpc.times
+    status = 0 if initial else 2 if mpc.status.startswith('fallback:') else 1
+    return np.concatenate([
+        rotation.T @ (velocity-ref.base_vel[:3]), -rotation[2], data.qvel[3:6],
+        [data.qpos[2]-ref.base_pos[2]],
+        Rotation.from_matrix(rotation @ ref.base_rot.T).as_rotvec(),
+        ref.stance, ref.scheduled_loading, ref.loading, force >= 1.,
+        relative.ravel(), np.zeros(4) if initial else force-mpc.forces[:, 2],
+        mpc.effective, np.eye(3)[status], [1.]])
+
+
+class Tuner:
+    """Generate proposals on the policy clock; commit them only after a valid solve."""
+
+    def __init__(self, policy, source='callable', timeout_s=.1):
+        if not np.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError('invalid policy timeout')
+        self.policy, self.source, self.timeout_s = policy, str(source), timeout_s
+        self.reset()
+
+    def reset(self):
+        self.offset = np.zeros(3)
+        self.history = None
+        self.disabled = False
+        self.reason = self.disabled_at = self.summary = None
+        self.decisions = []
+        self.steps = []
+        self.pending = None
+
+    def observe(self, data, ref, force, mpc):
+        now = frame(data, ref, force, mpc)
+        if now.shape != (FRAME,) or not np.isfinite(now).all() or not np.isfinite(force).all():
+            raise ValueError('invalid policy observation')
+        if self.history is None:
+            self.history = np.tile(now, (3, 1))
+            self.history[:2, -1] = 0.
+        else:
+            self.history[:2] = self.history[1:].copy()
+            self.history[2] = now
+        return self.history.ravel().copy()
+
+    def disable(self, mpc, now, reason='policy switched off'):
+        if not self.disabled:
+            self.disabled, self.reason, self.disabled_at = True, reason, now
+            self.pending = self.history = None
+            self.offset.fill(0.)
+            mpc.restore(now)
+
+    def _propose(self, data, ref, force, mpc):
+        obs = self.observe(data, ref, force, mpc)
+        start = time.perf_counter()
+        raw = np.asarray(self.policy(obs.copy()), dtype=float).copy()
+        elapsed = time.perf_counter() - start
+        if elapsed > self.timeout_s:
+            raise TimeoutError(f'policy exceeded {self.timeout_s:g} seconds')
+        if raw.shape != (3,) or not np.isfinite(raw).all():
+            raise ValueError('invalid policy action')
+        target, self.offset = filtered_action(self.offset, raw)
+        requested = np.exp(self.offset).clip(.8, 1.25)
+        mpc.set_multipliers(requested)
+        self.pending = dict(time=data.time, obs=obs, raw=raw, target=np.exp(target),
+                            requested=requested, alpha=mpc.effective.copy(), inference_s=elapsed,
+                            applied_time=-1., solve_id=-1)
+        self.decisions.append(self.pending)
+
+    def compute(self, data, ref, force, mpc):
+        if not np.isfinite(data.qpos).all() or not np.isfinite(data.qvel).all():
+            raise RuntimeError('nonfinite physical state')
+        if not self.disabled and len(self.steps) % DECIMATION == 0:
+            try:
+                self._propose(data, ref, force, mpc)
+            except Exception as exc:
+                # Policy callbacks are external. Preserve the fault and isolate the episode.
+                self.disable(mpc, data.time, f'{type(exc).__name__}: {exc}')
+        solves = len(mpc.times)
+        try:
+            result = mpc.compute(data, ref)
+        except TuningFault as exc:
+            self.disable(mpc, data.time, f'tuned MPC: {exc}')
+            return mpc.compute(data, ref)
+        if self.pending is not None and len(mpc.times) > solves:
+            self.pending.update(alpha=mpc.effective.copy(), applied_time=data.time,
+                                solve_id=len(mpc.times))
+            self.pending = None
+        return result
+
+    def record(self, data, ref, ev, mpc, wbc):
+        self.steps.append((ref.base_rot.copy(), ev.tangent_speed.sum(), mpc.effective.copy(),
+                           mpc.forces.copy(), wbc.last_forces.copy(), foot_velocities(mpc, data),
+                           ref.feet-data.site_xpos[mpc.sites], wbc.limit-abs(data.ctrl)))
+
+    def finish(self, out, summary, fast, mpc):
+        fields = {k: np.asarray([d[k] for d in self.decisions])
+                  for k in self.decisions[0]} if self.decisions else {}
+        keys = ('base_rot', 'slip_speed', 'effective', 'mpc_force', 'wbc_force',
+                'foot_velocity', 'foot_error', 'torque_margin')
+        fields.update(zip(keys, map(np.asarray, zip(*self.steps))))
+        np.savez_compressed(out/'tuning.npz', **fields, update_s=mpc.updates,
+                            qp_residuals=mpc.residuals)
+        accepted = bool(acceptance(summary)) if fast else None
+        active = bool(self.decisions and self.steps and not self.disabled)
+        summary.update(accepted=accepted, policy_active=active, policy_source=self.source,
+                       policy_disabled=self.disabled, policy_disabled_at_s=self.disabled_at,
+                       policy_disable_reason=self.reason, policy_decisions=len(self.decisions),
+                       policy_pass=active and (accepted if fast else summary['success']))
+        self.summary = summary
+        (out/'summary.json').write_text(json.dumps(summary, indent=2, allow_nan=False)+'\n')

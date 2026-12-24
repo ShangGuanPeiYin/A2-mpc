@@ -17,6 +17,13 @@ def motion(t, x, y, vx, start=1., end=3.):
                 mid_lateral_travel_m=abs(np.diff(y[a:b+1])).sum())
 
 
+def unplanned_loss(stance, loads, force):
+    """A scheduled transfer ramp may deliberately unload one foot."""
+    measured = force >= 1.
+    return ((measured.sum(1) < 2)
+            | np.any(stance & (loads >= .5) & ~measured, axis=1))
+
+
 class MotionTrace:
     def __init__(self):
         self.frames = []
@@ -36,14 +43,11 @@ class MotionTrace:
         dt = mpc.model.opt.timestep
         measured = force >= 1.
         count = measured.sum(1)
-        # Transfer ramps can deliberately take a foot through zero normal load.
-        expected = stance & (loads >= .5)
-        missing = np.any(expected & ~measured, axis=1)
         rpy = Rotation.from_quat(pose[:, [4, 5, 6, 3]]).as_euler('xyz', degrees=True)
         result = dict(planned_two_s=np.sum(stance.sum(1) == 2)*dt,
                       measured_two_s=np.sum(count == 2)*dt,
                       under_two_s=np.sum(count < 2)*dt,
-                      unplanned_loss_s=np.sum((count < 2) | missing)*dt,
+                      unplanned_loss_s=np.sum(unplanned_loss(stance, loads, force))*dt,
                       peak_roll_deg=abs(rpy[:, 0]).max(), peak_pitch_deg=abs(rpy[:, 1]).max(),
                       peak_yaw_deg=abs(rpy[:, 2]).max(), peak_lateral_m=abs(pose[:, 1]).max(),
                       abs_mechanical_work_J=np.sum(abs(tau*vel[:, 6:]))*dt,

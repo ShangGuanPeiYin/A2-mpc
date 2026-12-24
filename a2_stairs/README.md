@@ -23,6 +23,31 @@ python -m a2_stairs.batch --steps 20 --jobs 4 --out results/a2_stairs/grid
 
 单次运行用 `--steps 1` 和 `--steps 4` 可分别复现单级转换和连续换级。起步偏差由 `--dx`、`--dy`（米）和 `--yaw-deg`（度）设置。`--verbose` 打印每次换相。批跑默认使用新的输出目录，执行 3×3×3 组组合，每例保存测量轨迹。任何一例失败，批跑返回非零退出码。如批跑被打断，可用相同代码、相同步数和相同输出目录追加 `--resume`，保留已生成汇总的试验，从起点重跑中断的试验。
 
+## V3 在线调权与 PPO 训练
+
+见 [在线调参方案](RL_MPC_TUNING.md)。训练和加载策略需要在 `.venv-a2` 额外安装 PyTorch。原有无策略入口不需要 PyTorch。以下命令在仓库根目录执行，联调与长训分别使用新的输出目录。
+
+```bash
+source .venv-a2/bin/activate
+export CUDA_VISIBLE_DEVICES="" OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
+python -m a2_stairs.train_tuning --device cpu --short --updates 2 --max-steps 3000 --wall-seconds 1800 --disk-mb 1024 --out results/a2_stairs/short_01
+python -m a2_stairs.eval_tuning --policy results/a2_stairs/short_01/latest.pt --short --out results/a2_stairs/short_eval_01
+```
+
+正式 CPU 任务使用独立 tmux 会话。每次换用新 ID，启动脚本会拒绝重复目录和同仓库中由该脚本并发启动的任务。
+
+```bash
+id="a2_cpu_$(date -u +%Y%m%dT%H%M%SZ)"
+tmux new-session -d -s "$id" -c "$PWD" "bash scripts/train_tuning_cpu.sh $id"
+run="results/a2_stairs/rl_mpc/$id"
+cat "$run/status"
+tail -f "$run/console.log"
+```
+
+脚本使用单线程数值库和低优先级 CPU，种子为 0。上限为 48 小时或 20 万个策略步，包含校准和验收。脚本为完整回合与退出预留预算，每 10 次更新验收，全部课程通过后提前结束。训练目录预算 8 GiB，控制台保留前 128 MiB。运行目录记录提交、工作区状态、命令、开始与结束时间、退出码。退出码 0 也可能仅表示预算用尽，须检查 `train/status.json`、`train/updates.jsonl` 和每次验收的 `train/check-*/validation.json`。最近一次验收权重为 `train/last_evaluated.pt`，通过某一课程时保存 `train/check-*/passed.pt`。
+
+恢复前核实原进程已停止，按终态 `train/status.json` 中的 `charged_steps` 扣减本次消耗的策略步数，并扣减已用墙钟时间。若进程异常中断且缺少终态，先核查未计入的在途回合。使用 `python -m a2_stairs.train_tuning` 加 `--resume "$run/train/latest.pt"`，指定全新的 `--out` 和剩余的 `--max-steps`、`--wall-seconds`，其余训练参数与 `command.txt` 一致。不要用全额预算直接重启。
+
 ## V2 控制和数据流
 
 - **地形**从仿真场景读取各踏面的水平边界、板厚和顶面标高，生成 `StairModel`。本版本的地形坐标系为纵向 +X、向左 +Y、重力向下。运动学预测只使用由该模型另建的检查场景。接入 LiDAR 时，先将结果变换到相同坐标系，再提供有序踏面和平台。

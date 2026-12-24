@@ -1,0 +1,125 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from .tuning_reward import calibrate, integrate
+from .eval_tuning import CASES, required
+
+try:
+    import torch
+except ModuleNotFoundError:
+    torch = None
+
+
+class RewardTest(unittest.TestCase):
+    def trajectory(self, n):
+        m = dict(time=.002*(np.arange(n)+1), stance=np.ones((n, 4), bool),
+                 loads=np.ones((n, 4)), force=np.ones((n, 4)), pose=np.zeros((n, 7)))
+        t = dict(alpha=np.ones(((n+49)//50, 3)))
+        summary = dict(goal_x_m=1., success=False, reason='simulation time limit')
+        return m, t, summary
+
+    def test_loss_progress_terminal(self):
+        m, t, summary = self.trajectory(73)
+        m['pose'][:, 0] = np.r_[.5, .25, .5, np.full(70, .5)]
+        m['force'][30] = 0.
+        result = integrate(m, t, summary, np.zeros((73, 5)), np.ones(5), start_x=0.)
+        np.testing.assert_allclose(result['rewards'], [.99, -2.])
+        np.testing.assert_allclose(result['longest_loss_s'], .002)
+        np.testing.assert_allclose(result['loss_events_s'], [[.060, .062]])
+        summary.update(success=True, reason='summit')
+        reward = integrate(m, t, summary, np.zeros((73, 5)), np.ones(5), start_x=0.)
+        self.assertEqual(reward['rewards'][-1], 5.)
+
+    def test_nonfinite_and_missing_decision(self):
+        m, t, summary = self.trajectory(51)
+        raw = np.zeros((51, 5))
+        self.assertTrue(np.all(calibrate(raw) > 0))
+        raw[0, 0] = np.nan
+        with self.assertRaises(ValueError):
+            integrate(m, t, summary, raw, np.ones(5))
+        t['alpha'] = t['alpha'][:1]
+        with self.assertRaises(ValueError):
+            integrate(m, t, summary, np.zeros_like(raw), np.ones(5))
+
+    def test_schedule(self):
+        self.assertEqual(required(0), ('nominal',))
+        self.assertEqual(required(3), ('nominal', 'mu0.35'))
+        self.assertEqual(set(required(6)), set(CASES))
+
+
+@unittest.skipIf(torch is None, 'optional training dependency torch unavailable')
+class PPOTest(unittest.TestCase):
+    def test_terminal_gae(self):
+        from .ppo import gae
+        out = gae(torch.tensor([1., 2.]), torch.tensor([.5, 1.]))
+        np.testing.assert_allclose(out, [.5+.99+.99*.95, 1.])
+
+    def test_fit_discrete_and_history(self):
+        from .ppo import normalization
+        x = np.zeros((2, 156))
+        x[0, :-52] = 1000.
+        x[:, -52] = [1., 3.]
+        x[:, -1] = 1.
+        x[:, -52+13] = 1.
+        mean, std = normalization(x)
+        np.testing.assert_allclose(mean[::52], 2.)
+        np.testing.assert_allclose(mean[13::52], 0.)
+        np.testing.assert_allclose(std[13::52], 1.)
+
+    def test_resume_replays_next_update(self):
+        from .ppo import PPO, load_policy
+        torch.manual_seed(12)
+        agent = PPO()
+        obs = np.random.default_rng(13).normal(size=(7, 156))
+        obs[:, -1] = 1.
+        agent.calibrate(obs)
+
+        def update(trainer):
+            actions = np.stack([trainer.sample(x) for x in obs])
+            sample = trainer.rollout(obs, actions, np.arange(7, dtype=float))
+            report = trainer.update([sample])
+            self.assertEqual(report['optimizer_steps'], 4)
+            return actions
+
+        update(agent)
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d)/'checkpoint.pt'
+            agent.save(f, dict(updates=1))
+            expected = load_policy(f)(obs[0])
+            actions = update(agent)
+            copy = PPO()
+            self.assertEqual(copy.restore(f)['updates'], 1)
+            np.testing.assert_array_equal(copy.actor(torch.tensor(obs[0]).float()).detach(), expected)
+            np.testing.assert_array_equal(update(copy), actions)
+            for actual, reference in zip(copy.params, agent.params):
+                torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+    def test_reservation_and_event(self):
+        from .train_tuning import Training, preserve_event
+        from types import SimpleNamespace
+        from .train_tuning import StopBudget
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            cfg = SimpleNamespace(out=path, mode='full', seed=0, eval_every=10, stage_updates=10000,
+                                  max_steps=900, disk_mb=2048, wall_seconds=100)
+            train = Training(cfg)
+            train.reserve(2)
+            train.steps = 451
+            with self.assertRaises(StopBudget):
+                train.reserve(1)
+            n = 501
+            f = np.ones((n, 4))
+            f[220] = 0.
+            np.savez(path/'motion.npz', time=(np.arange(n)+1)*.002, force=f, loads=np.ones_like(f),
+                     stance=np.ones_like(f, bool), pose=f, vel=f, target=f, cmd=f, tau=f)
+            np.savez(path/'tuning.npz', **{k: f for k in (
+                'time', 'base_rot', 'slip_speed', 'effective', 'mpc_force', 'wbc_force',
+                'foot_velocity', 'foot_error', 'torque_margin', 'obs', 'raw', 'alpha',
+                'applied_time', 'solve_id')})
+            preserve_event(path, path/'event.npz')
+            with np.load(path/'event.npz') as event:
+                self.assertEqual(len(event['force']), 201)
+                self.assertEqual(event['event_s'], .442)

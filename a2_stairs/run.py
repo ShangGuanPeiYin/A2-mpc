@@ -21,7 +21,7 @@ from .planner import Planner
 from .terrain import StairModel, TouchdownHeightFilter
 
 
-def simulate(args):
+def simulate(args, tuner=None):
     # Retain compatibility with pre-QP experiment scripts passing a Namespace.
     defaults = dict(controller='v2', gait='auto', target_speed=.25, gait_reference=DEFAULT_REFERENCE,
                     mpc_horizon=20, plant_friction=FRICTION, control_mu=None, map_dx=0.,
@@ -29,6 +29,10 @@ def simulate(args):
                     shift_time=Planner.shift_time, swing_time=Planner.swing_time)
     args = argparse.Namespace(**(defaults | vars(args)))
     v3 = args.controller == 'v3'
+    if tuner is not None:
+        if not v3:
+            raise ValueError('policy requires V3')
+        tuner.reset()
     if args.control_mu is None:
         args.control_mu = .32 if v3 else CONTROL_MU
     model = build_model(steps=args.steps, dt=.002)
@@ -76,6 +80,7 @@ def simulate(args):
     foot_ids = [model.site(leg + '_foot').id for leg in LEGS]
     root = model.body('base_link').id
     reason = 'simulation time limit'
+    runtime_error = False
     last_stage = None
     if v3:
         trace = MotionTrace()
@@ -111,7 +116,8 @@ def simulate(args):
                     planner.set_geometry(stair, build_model(steps=args.steps, surfaces=stair.surfaces))
             support = stair.associate_contacts(measured_feet, ev.support_force >= 1.)
             ref = planner.update(data.time, measured_feet, data.xpos[root].copy(), support, ev.support_force)
-            forces = mpc.compute(data, ref)
+            forces = (mpc.compute(data, ref) if tuner is None else
+                      tuner.compute(data, ref, ev.support_force, mpc))
             begin = time.perf_counter()
             torque = wbc.compute(data, ref.feet, ref.foot_vel, ref.foot_acc,
                                  ref.base_pos, ref.base_rot, ref.base_vel, ref.stance, forces,
@@ -129,6 +135,8 @@ def simulate(args):
                                 solver_status=mpc.status, zero_command=ref.done)
             if v3:
                 trace.append(data, ref, ev, elapsed)
+                if tuner is not None:
+                    tuner.record(data, ref, ev, mpc, wbc)
             if args.verbose and (last_stage != (ref.stage, ref.leg, ref.target_id)):
                 print(f'{data.time:7.3f} {ref.stage} leg={ref.leg} surface={ref.target_id} '
                       f'base={data.xpos[root].round(3)} supports={ev.support_ids}', flush=True)
@@ -138,13 +146,20 @@ def simulate(args):
                 break
     except RuntimeError as err:
         reason = str(err)
+        runtime_error = not reason.startswith(('landing timeout', 'support recovery timeout',
+                                               'support unavailable'))
     if estimator:
         (ev.out / "corrections.json").write_text(json.dumps(corrections, indent=2)+"\n")
     extra = trace.finish(ev.out, mpc) if v3 else None
     if v3 and planner is not None:
         extra.update(crawl_fallback=planner.fallback_used, landing_replans=planner.replans, release_delay_s=planner.delayed_ticks*planner.dt,
                      touchdown_recoveries=planner.recoveries)
+    if tuner is not None:
+        extra.update(runtime_error=runtime_error, goal_x_m=float(planner.pose[planner.stop, 0])
+                     if planner is not None else None)
     summary = ev.finish(data, reason=reason, extra=extra)
+    if tuner is not None:
+        tuner.finish(ev.out, summary, args.steps == 20 and args.target_speed >= .20, mpc)
     print(summary, flush=True)
     return bool(ev.success and reason is None)
 
@@ -158,7 +173,7 @@ def add_controller_options(parser):
     parser.add_argument('--control-mu', type=float)
 
 
-def main():
+def make_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--steps', type=int, default=20, choices=range(1, 21), metavar='1..20')
     parser.add_argument('--dx', type=float, default=0.)
@@ -176,7 +191,20 @@ def main():
     parser.add_argument('--height-bias', type=float, default=0., help="Perceived height error in metres")
     parser.add_argument('--bias-step', type=int, default=2)
     parser.add_argument('--refine-height', action='store_true', help="Use touchdown to refine tread heights")
+    parser.add_argument('--policy', type=Path, help='frozen V3 online tuning checkpoint')
+    return parser
+
+
+def main():
+    parser = make_parser()
     args = parser.parse_args()
+    tuner = None
+    if args.policy is not None:
+        if args.controller != 'v3':
+            parser.error('--policy requires --controller v3')
+        from .ppo import load_policy
+        from .tuning import Tuner
+        tuner = Tuner(load_policy(args.policy), args.policy)
     if args.out is None:
         args.out = Path('results/a2_stairs/v3/standard' if args.controller == 'v3' else 'results/a2_stairs/standard')
     if not np.all(np.isfinite([args.shift_time, args.swing_time])) or min(args.shift_time, args.swing_time) <= 0:
@@ -189,7 +217,7 @@ def main():
         parser.error("--control-mu must be positive and no greater than nominal friction")
     if args.plant_friction <= 0 or not np.all(np.isfinite([args.plant_friction, args.height_bias, args.map_dx])):
         parser.error("test parameters must be finite and friction positive")
-    return 0 if simulate(args) else 1
+    return 0 if simulate(args, tuner) else 1
 
 
 if __name__ == '__main__':

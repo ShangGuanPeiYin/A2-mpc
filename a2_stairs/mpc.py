@@ -1,4 +1,6 @@
 """Finite-horizon single-rigid-body force MPC, in world coordinates."""
+import time
+
 import mujoco
 import numpy as np
 import osqp
@@ -112,6 +114,10 @@ class ForceMPC:
         return self.forces
 
 
+class TuningFault(RuntimeError):
+    """A tuned solve cannot be used. Discard its solver and retry with B0."""
+
+
 class PreviewMPC(ForceMPC):
     """Sparse multiple-shooting SRBD. Variables are 100 N forces and state errors."""
 
@@ -147,11 +153,106 @@ class PreviewMPC(ForceMPC):
             sparse.diags(np.tile(weights**2, h), dtype=float))), format='csc')
         self.q = np.zeros(24*h)
         self.last_time = None
+        self._base_cost = self.cost.copy()
+        self._base_matrix = self.matrix.copy()
+        self._state = 12*h + 12*np.arange(h)[:, None] + [2, 3, 4, 6, 7]
+        self._slots = self.cost.indptr[self._state]
+        self._dirty = self.tuning = False
+        self.requested = np.ones(3)
+        self.effective = np.ones(3)
+        self.residuals = []
+        self.updates = []
+
+    def set_multipliers(self, alpha):
+        """Stage quadratic (not residual) weights for the next actual solve."""
+        alpha = np.asarray(alpha, dtype=float)
+        if alpha.shape != (3,) or not np.all((.8 <= alpha) & (alpha <= 1.25)):
+            raise ValueError('MPC multipliers outside [0.8, 1.25]')
+        values = self._base_cost.data[self._slots] * alpha[[0, 1, 1, 2, 2]]
+        if not np.array_equal(values, self.cost.data[self._slots]):
+            self.cost.data[self._slots] = values
+            self._dirty = True
+        self.requested = alpha.copy()
+        self.tuning = True
+
+    def restore(self, now):
+        """Invalidate cached outputs. Keep previous finite force for the rate cost."""
+        self.cost = self._base_cost.copy()
+        self.matrix = self._base_matrix.copy()
+        self.q.fill(0.)
+        self.solver = self.solution = self.last_time = None
+        self.next_solve = now
+        self._dirty = self.tuning = False
+        self.effective = np.ones(3)
+        self.requested = np.ones(3)
+
+    def _validate_qp(self, lo, hi):
+        for matrix, base in ((self.cost, self._base_cost), (self.matrix, self._base_matrix)):
+            if (matrix.shape != base.shape or matrix.data.size != base.data.size
+                    or not np.array_equal(matrix.indices, base.indices)
+                    or not np.array_equal(matrix.indptr, base.indptr)
+                    or not np.isfinite(matrix.data).all()):
+                raise TuningFault('invalid QP structure or data')
+        if (not np.array_equal(self.cost.indices[self._slots], self._state)
+                or not np.all(self.cost.diagonal() > 0)
+                or not np.isfinite(self.q).all() or not (lo <= hi).all()
+                or np.isposinf(lo).any() or np.isneginf(hi).any()):
+            raise TuningFault('invalid QP objective or bounds')
+
+    def _verify_result(self, result, lo, hi):
+        """Recompute unscaled residuals with current P, A, not the OSQP cache."""
+        x, y = result.x, result.y
+        if result.info.status_val not in (1, 2):
+            raise TuningFault('OSQP: ' + result.info.status)
+        if not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise TuningFault('nonfinite OSQP solution')
+        ax = self.matrix @ x
+        z = np.clip(ax, lo, hi)
+        px = self.cost @ x + self.cost.T @ x - self.cost.diagonal()*x
+        aty = self.matrix.T @ y
+        settings = self.solver.settings
+        scale = 10 if result.info.status_val == 2 else 1
+        primal = abs(ax-z).max()
+        dual = abs(px + self.q + aty).max()
+        eps_p = settings.eps_abs + settings.eps_rel*max(abs(ax).max(), abs(z).max())
+        eps_d = settings.eps_abs + settings.eps_rel*max(abs(px).max(), abs(self.q).max(), abs(aty).max())
+        self.residuals.append((primal, dual, scale*eps_p, scale*eps_d))
+        if not (primal <= scale*eps_p and dual <= scale*eps_d):
+            raise TuningFault(f'OSQP residuals {primal:g}, {dual:g} violate tolerance')
+
+    def _solve(self, now, lo, hi):
+        start = time.perf_counter()
+        if self.tuning:
+            self._validate_qp(lo, hi)
+        if self.solver is None:
+            self.solver = osqp.OSQP()
+            self.solver.setup(P=self.cost, q=self.q, A=self.matrix, l=lo, u=hi,
+                              verbose=False, eps_abs=.0002, eps_rel=.001, max_iter=1000, adaptive_rho_interval=50)
+        else:
+            kwargs = dict(Ax=self.matrix.data, q=self.q, l=lo, u=hi)
+            if self._dirty:
+                kwargs['Px'] = self.cost.data
+            code = self.solver.update(**kwargs)
+            if code not in (None, 0):
+                raise TuningFault(f'OSQP update failed: {code}')
+        self._dirty = False
+        if self.tuning:
+            self.updates.append(time.perf_counter()-start)
+        if self.solution is not None:
+            x = self.solution.reshape(2, self.horizon, 12)
+            u = min(1., (now-self.last_time)/self.dt)
+            guess = x.copy()
+            guess[:, :-1] += u*np.diff(x, axis=1)
+            self.solver.warm_start(x=guess.ravel())
+        result = self.solver.solve(raise_error=False)
+        if self.tuning:
+            self._verify_result(result, lo, hi)
+            self.effective = self.requested.copy()
+        return result
 
     def compute(self, data, ref):
         if data.time < self.next_solve and np.array_equal(self.last_stance, ref.stance):
             return self.forces
-        import time
         start = time.perf_counter()
         self.next_solve = data.time+self.period-1.e-9
         self.last_stance = ref.stance.copy()
@@ -200,19 +301,16 @@ class PreviewMPC(ForceMPC):
         upper[:, :, 0] = scale*cap/100.
         lo, hi = np.r_[rhs.ravel(), lower.ravel()], np.r_[rhs.ravel(), upper.ravel()]
         self.q[:12] = -.02**2*100.*self.forces.ravel()
-        if self.solver is None:
-            self.solver = osqp.OSQP()
-            self.solver.setup(P=self.cost, q=self.q, A=self.matrix, l=lo, u=hi,
-                              verbose=False, eps_abs=.0002, eps_rel=.001, max_iter=1000, adaptive_rho_interval=50)
-        else:
-            self.solver.update(Ax=self.matrix.data, q=self.q, l=lo, u=hi)
-        if self.solution is not None:
-            x = self.solution.reshape(2, h, 12)
-            u = min(1., (data.time-self.last_time)/dt)
-            guess = x.copy()
-            guess[:, :-1] += u*np.diff(x, axis=1)
-            self.solver.warm_start(x=guess.ravel())
-        result = self.solver.solve(raise_error=False)
+        if not (np.isfinite(rhs).all() and np.isfinite(cap).all() and np.isfinite(scale).all()
+                and np.isfinite(self.forces).all() and np.isfinite(B).all() and np.isfinite(self.A).all()
+                and (lo <= hi).all()):
+            raise RuntimeError('invalid MPC state or constraints')
+        try:
+            result = self._solve(data.time, lo, hi)
+        except (osqp.OSQPException, RuntimeError, ValueError, FloatingPointError) as exc:
+            if self.tuning:
+                raise TuningFault(str(exc)) from exc
+            raise RuntimeError(f'B0 solver failure: {exc}') from exc
         self.times.append(time.perf_counter()-start)
         self.status = result.info.status
         if result.info.status_val in (1, 2):
