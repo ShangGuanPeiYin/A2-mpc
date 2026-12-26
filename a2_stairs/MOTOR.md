@@ -54,9 +54,9 @@ D 必须是非负的整周期延迟，T 可取任意非负有限毫秒值。在 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 python -m a2_stairs.run --controller v3 --terrain lidar --steps 20 --target-speed .30 \
-    --motor-delay-ms 4 --motor-tau-ms 5 --out results/a2_stairs/motor_demo
-python -m a2_stairs.motor_sweep --jobs 6 --out results/a2_stairs/motor_new
+    --motor-delay-ms 4 --motor-tau-ms 5 --out logs/a2_stairs/motor_demo
+python -m a2_stairs.motor_sweep --jobs 6 --out logs/a2_stairs/motor_new
 python -m unittest discover -s a2_stairs -t . -p 'test_*.py'
 ```
 
-汇总文件为 `motor_summary.csv` 和 `motor_summary.json`，各组目录有逐起点的 `batch.csv`、`batch.json` 和原始记录。当前工作树的本次仿真结果另存于 `results/a2_stairs/motor/`，包括标准起点的同步回放 `motor_comparison.mp4`、力矩响应图 `motor_tracking.png` 和承重分析图 `B_roll.png`。这些本地结果由 Git 忽略。
+汇总文件为 `motor_summary.csv` 和 `motor_summary.json`，各组目录有逐起点的 `batch.csv`、`batch.json` 和原始记录。当前工作树的本次仿真结果另存于 `logs/a2_stairs/motor/`，包括标准起点的同步回放 `motor_comparison.mp4`、力矩响应图 `motor_tracking.png` 和承重分析图 `B_roll.png`。这些本地结果由 Git 忽略。

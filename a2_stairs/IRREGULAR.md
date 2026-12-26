@@ -29,11 +29,11 @@
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-root=results/a2_stairs/irregular_new
+root=logs/a2_stairs/irregular_new
 common=(--controller v3 --terrain lidar --steps 20 --scene-run .20 --target-speed .30 --delay-profile stress)
 python -m a2_stairs.run "${common[@]}" --scene-rise-range .10 .23 --scene-seed 0 --out "$root/random00"
 python -m a2_stairs.lidar_audit "$root/random00"
 python -m a2_stairs.run "${common[@]}" --scene-rises .10 .15 .10 .15 .10 .15 .10 .15 .10 .15 .10 .15 .10 .15 .10 .15 .10 .15 .10 .15 --out "$root/alt10_15"
 ```
 
-将种子换成 0 至 19，或将 stress 换成 reference 即可复测对应组。控制程序只在登顶后返回成功，速度与稳定性还需用 validation.acceptance 单独判定。本次工作树中的 results/a2_stairs/irregular/ 有逐条汇总 report.csv、右侧录像 random00-right.mp4、复核脚本 check.py 和各次原始记录。最高触地编号 0 为平地，1 至 20 为台阶，21 为平台。
+将种子换成 0 至 19，或将 stress 换成 reference 即可复测对应组。控制程序只在登顶后返回成功，速度与稳定性还需用 validation.acceptance 单独判定。本次工作树中的 logs/a2_stairs/irregular/ 有逐条汇总 report.csv、右侧录像 random00-right.mp4、复核脚本 check.py 和各次原始记录。最高触地编号 0 为平地，1 至 20 为台阶，21 为平台。

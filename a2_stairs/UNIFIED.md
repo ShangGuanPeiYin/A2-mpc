@@ -15,13 +15,13 @@
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-python -m a2_stairs.paired --first 2000 --count 100 --jobs 4 --out results/a2_stairs/new_pairs
+python -m a2_stairs.paired --first 2000 --count 100 --jobs 4 --out logs/a2_stairs/new_pairs
 args=(--controller v4 --terrain lidar --target-speed .30 --delay-profile stress --steps 20 --scene-seed 2026 --scene-rise-range .10 .23)
-python -m a2_stairs.run "${args[@]}" --solid --out results/a2_stairs/solid2026
-python -m a2_stairs.run "${args[@]}" --out results/a2_stairs/open2026
+python -m a2_stairs.run "${args[@]}" --solid --out logs/a2_stairs/solid2026
+python -m a2_stairs.run "${args[@]}" --out logs/a2_stairs/open2026
 ```
 
-`summary.json` 中的 detected_structure 是识别结果。批量文件 report.csv 的 kind 是模拟器生成的结构标签，仅在仿真后对照。accepted 要求结构识别正确、平台四足站稳 2 s 并通过 V4 运动稳定性检查。批处理完成不代表每条路线都通过。原始数据与离线核查记录保存在本机忽略目录 `results/a2_stairs/unified/`。
+`summary.json` 中的 detected_structure 是识别结果。批量文件 report.csv 的 kind 是模拟器生成的结构标签，仅在仿真后对照。accepted 要求结构识别正确、平台四足站稳 2 s 并通过 V4 运动稳定性检查。批处理完成不代表每条路线都通过。原始数据与离线核查记录保存在本机忽略目录 `logs/a2_stairs/unified/`。
 
 ## 种子 2026 的失败复盘
 
@@ -44,4 +44,4 @@ python -m a2_stairs.run "${args[@]}" --out results/a2_stairs/open2026
 
 共 100 条独立高度序列、200 次正式运行。批处理中途进程退出，保留已完成试验，按原代码摘要重新运行未完成的试验。所有种子和物理场景组合各计一次。识别正确只代表实心或镂空标签正确，不保证每一级地图无误。种子 2026 在尚未看到平台时提前终止，不能对这次试验做全程地图误差统计。
 
-[失败与成功对照视频](../results/a2_stairs/unified/2026-right.mp4) · [逐次验收](../results/a2_stairs/unified/report.csv) · [离线点云复核](../results/a2_stairs/unified/audit.csv) · [载荷记录](../results/a2_stairs/unified/diagnostic/gate.jsonl)
+[失败与成功对照视频](../logs/a2_stairs/unified/2026-right.mp4) · [逐次验收](../logs/a2_stairs/unified/report.csv) · [离线点云复核](../logs/a2_stairs/unified/audit.csv) · [载荷记录](../logs/a2_stairs/unified/diagnostic/gate.jsonl)

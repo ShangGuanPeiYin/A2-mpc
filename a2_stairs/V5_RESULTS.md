@@ -50,6 +50,6 @@
 
 种子 2026 的两条录像从实际仿真的 50 Hz 位姿记录按 25 fps 回放，均为 −Y 侧、原速。每条保存 520 对双雷达扫描，分别脱离仿真重建和复核。每条随机路线保存足端载荷、轨迹和汇总数据。批处理曾在累计完成 120 次、156 次时中断，依据控制代码摘要及已有结果续跑，按种子、结构和高度序列复核去重。
 
-本机文件位于工作树的 results/a2_stairs/v5 目录，未提交大型仿真数据。
+本机文件位于工作树的 logs/a2_stairs/v5 目录，未提交大型仿真数据。
 
-[并排录像](../results/a2_stairs/v5/2026-right.mp4) · [实心录像](../results/a2_stairs/v5/solid/2026/right.mp4) · [镂空录像](../results/a2_stairs/v5/open/2026/right.mp4) · [每次结果](../results/a2_stairs/v5/report.csv) · [复核与严格指标](../results/a2_stairs/v5/audit.csv) · [逐次失载](../results/a2_stairs/v5/load_events.csv)
+[并排录像](../logs/a2_stairs/v5/2026-right.mp4) · [实心录像](../logs/a2_stairs/v5/solid/2026/right.mp4) · [镂空录像](../logs/a2_stairs/v5/open/2026/right.mp4) · [每次结果](../logs/a2_stairs/v5/report.csv) · [复核与严格指标](../logs/a2_stairs/v5/audit.csv) · [逐次失载](../logs/a2_stairs/v5/load_events.csv)

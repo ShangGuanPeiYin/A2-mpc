@@ -1,5 +1,7 @@
 # A2 镂空楼梯仿真
 
+实验结果统一存放在本工作树的 `logs/`，不提交 Git。`a2_stairs.run` 未指定 `--out` 时写入 `logs/a2_stairs/<控制器版本>/<地形来源>/<年月日_时分秒_微秒>/`。批量实验请在项目根目录指定 `--out logs/a2_stairs/<实验名>/<场景>/<种子>`。成片放在 `logs/videos/<主题>/`，历史调参记录放在 `logs/archive/`。
+
 A2 从底部平地起步，登上 20 级独立薄踏板，在 4 m 高的顶部平台停稳。每级升高与进深均为 20 cm，板宽 80 cm、厚 1 cm，平台长 2 m。当前分支默认运行 V3。模拟 LiDAR 提供点云，规划器在线识别踏面并延长轨迹，MPC 和全身控制器执行运动。仿真仍提供机身与关节状态、足端载荷。
 
 [点云识别下行楼梯、自动转身和倒退下楼](AUTO_DOWN.md) · [单独测试下楼步态](V5.md)
@@ -21,9 +23,9 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 python -m a2_stairs.model
 python -m unittest discover -s a2_stairs -t . -p 'test_*.py'
 python -m a2_stairs.run --controller v3 --terrain lidar --target-speed .30
-python -m a2_stairs.run --controller v2 --steps 20 --dynamics pinocchio --out results/a2_stairs/standard
-python -m a2_stairs.replay results/a2_stairs/standard --speed 4
-python -m a2_stairs.batch --controller v2 --steps 20 --jobs 4 --out results/a2_stairs/grid
+python -m a2_stairs.run --controller v2 --steps 20 --dynamics pinocchio --out logs/a2_stairs/v2/standard
+python -m a2_stairs.replay logs/a2_stairs/v2/standard --speed 4
+python -m a2_stairs.batch --controller v2 --steps 20 --jobs 4 --out logs/a2_stairs/grid
 ```
 
 单次运行用 `--steps 1` 和 `--steps 4` 可分别复现单级转换和连续换级。起步偏差由 `--dx`、`--dy`（米）和 `--yaw-deg`（度）设置。`--verbose` 打印每次换相。批跑默认使用新的输出目录，执行 3×3×3 组组合，每例保存测量轨迹。任何一例失败，批跑返回非零退出码。如批跑被打断，可用相同代码、相同步数和相同输出目录追加 `--resume`，保留已生成汇总的试验，从起点重跑中断的试验。
@@ -43,10 +45,10 @@ python -m a2_stairs.batch --controller v2 --steps 20 --jobs 4 --out results/a2_s
 以下命令分别测试地形误差、物理摩擦、组合扰动和缩短步态时间，建议使用独立输出目录。
 
 ```bash
-python -m a2_stairs.run --controller v2 --steps 4 --height-bias .015 --bias-step 2 --refine-height --out results/a2_stairs/height
-python -m a2_stairs.run --controller v2 --steps 20 --plant-friction .45 --out results/a2_stairs/friction
-python -m a2_stairs.run --controller v2 --steps 20 --plant-friction .45 --map-dx .02 --height-bias .015 --bias-step 9 --yaw-deg 5 --refine-height --out results/a2_stairs/combined
-python -m a2_stairs.run --controller v2 --steps 20 --shift-time .528 --swing-time .624 --out results/a2_stairs/fast
+python -m a2_stairs.run --controller v2 --steps 4 --height-bias .015 --bias-step 2 --refine-height --out logs/a2_stairs/height
+python -m a2_stairs.run --controller v2 --steps 20 --plant-friction .45 --out logs/a2_stairs/friction
+python -m a2_stairs.run --controller v2 --steps 20 --plant-friction .45 --map-dx .02 --height-bias .015 --bias-step 9 --yaw-deg 5 --refine-height --out logs/a2_stairs/combined
+python -m a2_stairs.run --controller v2 --steps 20 --shift-time .528 --swing-time .624 --out logs/a2_stairs/fast
 ```
 
 `--map-dx` 和 `--height-bias` 只改变规划器收到的踏面，单位为米。物理楼梯不动。`--plant-friction` 只改变物理接触。可用 `--control-mu .32` 单独收紧 MPC 和 WBC 的摩擦约束，控制器不读取物理摩擦参数。可选的 `--refine-height` 使用摆腿末段足中心和载荷反馈，要求触点接近目标且远离边缘，持续 12 ms 高度一致，偏差在 6 至 25 mm 之间。每级最多修正一次，更新规划碰撞场景并保存 `corrections.json`。它无法预防首次触地之前的碰撞，也未估计水平偏移。仿真仍使用真实机身状态，未验证实机实时性。
@@ -56,11 +58,11 @@ python -m a2_stairs.run --controller v2 --steps 20 --shift-time .528 --swing-tim
 基线为提交 `60c6cbc` 的原控制器。使用相同的评估器重跑两组网格，避免从 30 Hz CSV 推测单周期峰值。以下命令从仓库根目录执行，先激活环境并设置上述线程变量。
 
 ```bash
-mkdir -p results/a2_stairs
+mkdir -p logs/a2_stairs
 baseline=$(mktemp -d)
 git archive 60c6cbc a2_stairs | tar -x -C "$baseline"
 cp a2_stairs/evaluation.py "$baseline/a2_stairs/"
-out=$(mktemp -d "$PWD/results/a2_stairs/comparison.XXXXXX")
+out="$PWD/logs/a2_stairs/comparison/$(date +%Y%m%d_%H%M%S)"
 (cd "$baseline" && python -m a2_stairs.batch --jobs 6 --out "$out/original")
 python -m a2_stairs.batch --controller v2 --jobs 6 --out "$out/qp"
 python -m a2_stairs.compare "$out/original" "$out/qp" --out "$out"
@@ -97,6 +99,6 @@ python -m a2_stairs.flat front front-left left back-left back back-right right f
 从楼顶开始，由前后两路模拟点云建立下行踏面地图。使用独立下行入口，保持机头朝上坡。运行示例、时延模型、适用条件及验收口径见 [V5](V5.md)。
 
 ```bash
-OPENBLAS_NUM_THREADS=1 python -m a2_stairs.down_run --steps 20 --seed 2026 --out results/a2_stairs/descending/2026
-MUJOCO_GL=egl python -m a2_stairs.down_video results/a2_stairs/descending/2026
+OPENBLAS_NUM_THREADS=1 python -m a2_stairs.down_run --steps 20 --seed 2026 --out logs/a2_stairs/descending/2026
+MUJOCO_GL=egl python -m a2_stairs.down_video logs/a2_stairs/descending/2026
 ```

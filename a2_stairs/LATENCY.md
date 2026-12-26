@@ -48,7 +48,7 @@ V3 自动步态，目标 0.30 m/s。每级高和深均为 20 cm，共 20 级。�
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-root=results/a2_stairs/latency_new
+root=logs/a2_stairs/latency_new
 common=(--controller v3 --terrain lidar --steps 20 --target-speed .30)
 python -m a2_stairs.run "${common[@]}" --out "$root/demo"
 python -m a2_stairs.lidar_audit "$root/demo"
@@ -57,7 +57,7 @@ python -m a2_stairs.batch "${common[@]}" --jobs 4 --delay-profile stress --out "
 python -m a2_stairs.batch "${common[@]}" --jobs 4 --delay-profile stress --no-delay-compensation --out "$root/stress_off"
 ```
 
-单独指定 `--motor-delay-ms` 或 `--motor-tau-ms` 会沿用旧的 manual 行为。做参数失配试验时应明确指定配置名，例如 `--delay-profile stress --motor-delay-ms 6 --motor-tau-ms 8`。可独立追加 `--estimated-delay-ms 8 --estimated-tau-ms 8` 调整控制器。指令、反馈和地图延迟均需为 2 ms 的整数倍。当前工作树的本地结果在 `results/a2_stairs/latency/`，含 `report.json`、`audit.json`、`comparison.mp4`、逐次记录和复核脚本，均由 Git 忽略。
+单独指定 `--motor-delay-ms` 或 `--motor-tau-ms` 会沿用旧的 manual 行为。做参数失配试验时应明确指定配置名，例如 `--delay-profile stress --motor-delay-ms 6 --motor-tau-ms 8`。可独立追加 `--estimated-delay-ms 8 --estimated-tau-ms 8` 调整控制器。指令、反馈和地图延迟均需为 2 ms 的整数倍。当前工作树的本地结果在 `logs/a2_stairs/latency/`，含 `report.json`、`audit.json`、`comparison.mp4`、逐次记录和复核脚本，均由 Git 忽略。
 
 ## 实机前还需要验证
 

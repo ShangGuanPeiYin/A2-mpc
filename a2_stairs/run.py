@@ -4,6 +4,7 @@ import json
 import sys
 import time
 from dataclasses import asdict, replace
+from datetime import datetime
 from pathlib import Path
 
 import mujoco
@@ -337,6 +338,7 @@ def main():
     parser.add_argument('--dy', type=float, default=0.)
     parser.add_argument('--yaw-deg', type=float, default=0.)
     parser.add_argument('--timeout', type=float, default=300., help='simulated seconds')
+    log_root = Path(__file__).resolve().parents[1] / 'logs' / 'a2_stairs'
     parser.add_argument('--out', type=Path, default=None)
     parser.add_argument('--dynamics', choices=('auto','pinocchio','mujoco'), default='auto')
     parser.add_argument('--verbose', action='store_true')
@@ -371,8 +373,6 @@ def main():
     if args.terrain == 'lidar':
         if args.controller == 'v2' or args.refine_height or args.map_dx or args.height_bias:
             parser.error('Use --controller v3 or v4 for LiDAR without map bias or touchdown refinement')
-        if args.out is None:
-            args.out = Path('results/a2_stairs/v4/standard' if args.controller == 'v4' else 'results/a2_stairs/lidar/standard')
     if args.scene_rises is not None:
         args.scene_rise = args.scene_rises
     if args.scene_rise_range is not None:
@@ -392,7 +392,8 @@ def main():
     if not np.isfinite([args.scene_run, args.scene_origin]).all() or args.scene_run <= 0:
         parser.error('Expected finite scene parameters with positive run')
     if args.out is None:
-        args.out = Path('results/a2_stairs/v3/standard' if args.controller != 'v2' else 'results/a2_stairs/standard')
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        args.out = log_root / args.controller / args.terrain / stamp
     if not np.all(np.isfinite([args.shift_time, args.swing_time])) or min(args.shift_time, args.swing_time) <= 0:
         parser.error("phase durations must be finite and positive")
     if args.height_bias and not 1 <= args.bias_step <= args.steps:

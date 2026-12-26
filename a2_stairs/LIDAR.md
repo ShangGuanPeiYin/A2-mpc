@@ -10,7 +10,7 @@
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
-root=results/a2_stairs/lidar
+root=logs/a2_stairs/lidar
 python -m a2_stairs.run --controller v3 --terrain lidar --delay-profile manual --target-speed .30 --steps 20 --out "$root/demo"
 python -m a2_stairs.lidar_replay "$root/demo" "$root/demo.mp4"
 python -m a2_stairs.lidar_audit "$root/demo"

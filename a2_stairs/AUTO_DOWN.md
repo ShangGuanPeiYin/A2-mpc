@@ -8,7 +8,7 @@
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MUJOCO_GL=egl
-D=results/a2_stairs/auto_new
+D=logs/a2_stairs/auto_new
 python -m a2_stairs.auto_run --solid --steps 20 --seed 2026 --record --out "$D/solid/2026"
 python -m a2_stairs.auto_run --steps 20 --seed 2026 --record --out "$D/open/2026"
 python -m a2_stairs.auto_video "$D/solid/2026"
@@ -43,7 +43,7 @@ python -m unittest a2_stairs.test_auto_down
 
 混合路线传给 `simulate` 的高度按自下而上排列，单位为 cm，依次为 14、16、18、23、23、15、16、12、17、14.5、17.5、23、23、15、13。两种结构均出现两次 Trot → Crawl → Trot。纯平地保持直行，单级落差和转身区域点云不足的场景停在楼顶。14.2 s 中断点云时不会启动下楼，20.5 s 中断时在已确认踏面收步。仿真在停稳或报告异常后终止。
 
-录像采用 2026，实测每次转身漂移均低于 4 mm。实心 2026 的下楼段有 2 ms、镂空 2020 有 4 ms 的计划支撑足失载，完成条件和 V4 零失载条件分开看。完整测量可在本机 [report.csv](../results/a2_stairs/auto_down/report.csv) 查看。运行 `PYTHONPATH=. python results/a2_stairs/auto_down/audit.py` 可复核本批数据和两条录像对应的原始点云。
+录像采用 2026，实测每次转身漂移均低于 4 mm。实心 2026 的下楼段有 2 ms、镂空 2020 有 4 ms 的计划支撑足失载，完成条件和 V4 零失载条件分开看。完整测量可在本机 [report.csv](../logs/a2_stairs/auto_down/report.csv) 查看。运行 `PYTHONPATH=. python logs/a2_stairs/auto_down/audit.py` 可复核本批数据和两条录像对应的原始点云。
 
 ## 适用范围
 
