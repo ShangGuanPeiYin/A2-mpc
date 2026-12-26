@@ -1,8 +1,12 @@
 # A2 镂空楼梯仿真
 
-A2 从底部平地起步，登上 20 级独立薄踏板，在 4 m 高的顶部平台停稳。每级升高与进深均为 20 cm，板宽 80 cm、厚 1 cm，平台长 2 m。仿真直接提供踏面、机身状态和足端接触反馈。默认控制器是 V2。V3 预先规划连续步态，运行时用接触反馈、MPC 和全身控制器执行。
+A2 从底部平地起步，登上 20 级独立薄踏板，在 4 m 高的顶部平台停稳。每级升高与进深均为 20 cm，板宽 80 cm、厚 1 cm，平台长 2 m。当前分支默认运行 V3。模拟 LiDAR 提供点云，规划器在线识别踏面并延长轨迹，MPC 和全身控制器执行运动。仿真仍提供机身与关节状态、足端载荷。
 
-[查看 V3 运行说明与仿真验收](V3.md)。在已有环境中可用 `python -m a2_stairs.run --controller v3 --target-speed .30 --steps 20` 运行快速方案。
+[点云识别下行楼梯、自动转身和倒退下楼](AUTO_DOWN.md) · [单独测试下楼步态](V5.md)
+
+[统一点云识别与配对测试](UNIFIED.md) · [V4 自适应控制与验收](V4.md) · [V3 不等高楼梯测试](IRREGULAR.md) · [延迟模型、补偿和实测结果](LATENCY.md) · [点云方案、回放和验收](LIDAR.md) · [原 V3 真值地图基线](V3.md)
+
+在已有环境中用 `python -m a2_stairs.run --controller v3 --terrain lidar --target-speed .30` 运行快速方案。V3 点云模式默认使用 `reference`，包含指令延迟、电机一阶响应、反馈延迟、地图延迟和补偿。`--no-delay-compensation` 保留全部延迟并关闭补偿。`--delay-profile manual` 可复现理想执行器基线。显式指定 `--terrain scene` 可复测原真值基线。下文的 V2 回归保留原场景读取方式。
 
 ## 运行
 
@@ -16,9 +20,10 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 
 python -m a2_stairs.model
 python -m unittest discover -s a2_stairs -t . -p 'test_*.py'
-python -m a2_stairs.run --steps 20 --dynamics pinocchio --out results/a2_stairs/standard
+python -m a2_stairs.run --controller v3 --terrain lidar --target-speed .30
+python -m a2_stairs.run --controller v2 --steps 20 --dynamics pinocchio --out results/a2_stairs/standard
 python -m a2_stairs.replay results/a2_stairs/standard --speed 4
-python -m a2_stairs.batch --steps 20 --jobs 4 --out results/a2_stairs/grid
+python -m a2_stairs.batch --controller v2 --steps 20 --jobs 4 --out results/a2_stairs/grid
 ```
 
 单次运行用 `--steps 1` 和 `--steps 4` 可分别复现单级转换和连续换级。起步偏差由 `--dx`、`--dy`（米）和 `--yaw-deg`（度）设置。`--verbose` 打印每次换相。批跑默认使用新的输出目录，执行 3×3×3 组组合，每例保存测量轨迹。任何一例失败，批跑返回非零退出码。如批跑被打断，可用相同代码、相同步数和相同输出目录追加 `--resume`，保留已生成汇总的试验，从起点重跑中断的试验。
@@ -38,10 +43,10 @@ python -m a2_stairs.batch --steps 20 --jobs 4 --out results/a2_stairs/grid
 以下命令分别测试地形误差、物理摩擦、组合扰动和缩短步态时间，建议使用独立输出目录。
 
 ```bash
-python -m a2_stairs.run --steps 4 --height-bias .015 --bias-step 2 --refine-height --out results/a2_stairs/height
-python -m a2_stairs.run --steps 20 --plant-friction .45 --out results/a2_stairs/friction
-python -m a2_stairs.run --steps 20 --plant-friction .45 --map-dx .02 --height-bias .015 --bias-step 9 --yaw-deg 5 --refine-height --out results/a2_stairs/combined
-python -m a2_stairs.run --steps 20 --shift-time .528 --swing-time .624 --out results/a2_stairs/fast
+python -m a2_stairs.run --controller v2 --steps 4 --height-bias .015 --bias-step 2 --refine-height --out results/a2_stairs/height
+python -m a2_stairs.run --controller v2 --steps 20 --plant-friction .45 --out results/a2_stairs/friction
+python -m a2_stairs.run --controller v2 --steps 20 --plant-friction .45 --map-dx .02 --height-bias .015 --bias-step 9 --yaw-deg 5 --refine-height --out results/a2_stairs/combined
+python -m a2_stairs.run --controller v2 --steps 20 --shift-time .528 --swing-time .624 --out results/a2_stairs/fast
 ```
 
 `--map-dx` 和 `--height-bias` 只改变规划器收到的踏面，单位为米。物理楼梯不动。`--plant-friction` 只改变物理接触。可用 `--control-mu .32` 单独收紧 MPC 和 WBC 的摩擦约束，控制器不读取物理摩擦参数。可选的 `--refine-height` 使用摆腿末段足中心和载荷反馈，要求触点接近目标且远离边缘，持续 12 ms 高度一致，偏差在 6 至 25 mm 之间。每级最多修正一次，更新规划碰撞场景并保存 `corrections.json`。它无法预防首次触地之前的碰撞，也未估计水平偏移。仿真仍使用真实机身状态，未验证实机实时性。
@@ -57,7 +62,7 @@ git archive 60c6cbc a2_stairs | tar -x -C "$baseline"
 cp a2_stairs/evaluation.py "$baseline/a2_stairs/"
 out=$(mktemp -d "$PWD/results/a2_stairs/comparison.XXXXXX")
 (cd "$baseline" && python -m a2_stairs.batch --jobs 6 --out "$out/original")
-python -m a2_stairs.batch --jobs 6 --out "$out/qp"
+python -m a2_stairs.batch --controller v2 --jobs 6 --out "$out/qp"
 python -m a2_stairs.compare "$out/original" "$out/qp" --out "$out"
 ```
 
@@ -65,3 +70,33 @@ python -m a2_stairs.compare "$out/original" "$out/qp" --out "$out"
 - `peak_torque_change_Nm` 为任一关节相邻 2 ms 指令的最大绝对变化，不含首帧。力矩平滑为软惩罚，未标定电机带宽。
 - `max_stance_foot_drift_m` 为同一踏面连续承重期间球心相对起点的最大水平位移，含滚动。`cumulative_contact_slide_m` 分足积分接触点切向速率。`min_loaded_edge_m` 为非地面承重期间足中心至踏面边界的最小水平距离。
 - `paired.csv` 保留所有起点的结果，`comparison.json` 仅对两版都成功的匹配试验统计均值和极值，另列各自通过数。
+
+### 平地八向行走与转向
+
+在仓库根目录执行，默认保持初始朝向。速度指令以当前机头为前，左侧为正 y。
+每个方向默认 14 个半步，每半步 0.30 秒。速度默认 0.20 m/s，上限 0.25 m/s。
+换向时在一个半步内线性过渡速度。测试场地为 4 m 正方形，参考中心限于各轴 ±1.45 m。
+
+```bash
+python -m a2_stairs.flat left --speed 0.2
+# 原地左转约 90 度，负值为右转
+python -m a2_stairs.flat turn --yaw-rate 0.436332 --half-steps 12
+# 边前进边右转
+python -m a2_stairs.flat front --speed 0.2 --yaw-rate -0.4
+python -m a2_stairs.flat front front-left left back-left back back-right right front-right --half-steps 7 --save eight.npz
+```
+
+`--yaw-rate` 以 rad/s 为单位，范围 ±0.5，作用于整条命令。每段目标转角等于角速度乘半步数再乘 0.30 秒。Python 可通过 `simulate(commands)` 按半步传入不同的 `[vx, vy, wz]`，也兼容原有的 `[vx, vy]`。输出中 `end_yaw_deg` 是展开后的最终偏航角，`max_yaw_deg` 是主值范围内的最大绝对值。指令在仿真前给定。
+
+平地模式单独运行，假设地面水平，使用延迟的仿真位姿、对角步态、ForceMPC 和 WBC。
+指令延迟 4 ms、电机时间常数 5 ms、反馈延迟 2 ms。未接入 LiDAR 自动切换楼梯。
+输出包括终点位置、跟踪误差、最大横滚或俯仰绝对值、最大偏航绝对值及最后 0.2 秒的最大水平速度。
+
+### V5 双雷达倒退下楼
+
+从楼顶开始，由前后两路模拟点云建立下行踏面地图。使用独立下行入口，保持机头朝上坡。运行示例、时延模型、适用条件及验收口径见 [V5](V5.md)。
+
+```bash
+OPENBLAS_NUM_THREADS=1 python -m a2_stairs.down_run --steps 20 --seed 2026 --out results/a2_stairs/descending/2026
+MUJOCO_GL=egl python -m a2_stairs.down_video results/a2_stairs/descending/2026
+```

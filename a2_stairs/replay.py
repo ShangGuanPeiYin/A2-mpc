@@ -1,6 +1,7 @@
 """Render a recorded trial from its measured joint and floating-base trajectory."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +19,9 @@ def render(recording, output, width=640, height=480, fps=30, speed=1.0):
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("ffmpeg is required for MP4 encoding")
     with np.load(recording, allow_pickle=False) as archive:
-        model = build_model(steps=int(archive["steps"]), dt=float(archive["dt"]),
+        settings = Path(recording).with_name('settings.json')
+        scene = json.loads(settings.read_text()).get('physical_scene', {}) if settings.exists() else {}
+        model = build_model(**scene, steps=int(archive["steps"]), dt=float(archive["dt"]),
                             model_path=str(archive["model_path"]) or None)
         qpos = archive["qpos"]
         times = archive["time"]

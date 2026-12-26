@@ -40,11 +40,28 @@ def acceptance(summary):
             and summary["sampled_min_all_shank_to_plate_m"] >= .01)
 
 
+def stability_failures(summary):
+    """Report all V4 acceptance failures independently of climbing speed."""
+    if not summary.get('success'):
+        return [summary.get('reason', 'incomplete')]
+    upper = dict(unplanned_loss_s=0., under_two_s=0., max_stance_foot_drift_m=.03,
+                 peak_torque_change_Nm=10., command_peak_change_Nm=9.91,
+                 saturated_sample_fraction=0., max_joint_speed_ratio=1.)
+    lower = dict(min_foot_nosing_clearance_m=.030, sampled_min_all_shank_to_plate_m=.010,
+                 min_joint_margin_rad=0., min_loaded_edge_m=.042)
+    return ([k for k,x in upper.items() if summary.get(k) is None or not summary[k] <= x]
+            + [k for k,x in lower.items() if summary.get(k) is None or not summary[k] >= x])
+
+
+def stable_acceptance(summary):
+    return not stability_failures(summary)
+
+
 def run(root, trial):
     name, steps, speed, options = trial
     folder = root / name
     folder.mkdir()
-    cmd = [sys.executable, "-m", "a2_stairs.run", "--controller", "v3", "--steps", str(steps),
+    cmd = [sys.executable, "-m", "a2_stairs.run", "--controller", "v3", "--terrain", "scene", "--steps", str(steps),
            "--target-speed", str(speed), "--out", str(folder), *options]
     env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
     with (folder / "run.log").open("w") as log:

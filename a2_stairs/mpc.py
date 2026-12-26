@@ -5,7 +5,7 @@ import osqp
 from scipy import sparse
 from scipy.spatial.transform import Rotation
 
-from .model import CONTROL_MU, MAX_WEIGHT_SHARE, SUPPORT_MIN_N
+from .model import CONTROL_MU, MAX_WEIGHT_SHARE, SUPPORT_MIN_N, PREVIEW_MIN_N
 
 
 def skew(r):
@@ -53,7 +53,9 @@ class ForceMPC:
         inverse_inertia = np.linalg.inv(inertia)
         orientation_error = Rotation.from_matrix(R @ ref.base_rot.T).as_rotvec()
         state = np.r_[data.xpos[self.root] - ref.base_pos, orientation_error,
-                      data.qvel[:3] - ref.base_vel, R @ data.qvel[3:6]]
+                      data.qvel[:3] - ref.base_vel[:3], R @ data.qvel[3:6]]
+        if len(ref.base_vel) == 6:
+            state[9:] -= ref.base_vel[3:]
         A = np.eye(12)
         A[:6, 6:] = dt*np.eye(6)
         gravity = np.r_[self.model.opt.gravity, [0., 0., 0.]]
@@ -64,7 +66,7 @@ class ForceMPC:
         contacts[0] = ref.stance
         for k in range(H):
             # Every future touchdown gets its own moment arm about the predicted COM.
-            predicted_com = com + k*dt*ref.base_vel
+            predicted_com = com + k*dt*ref.base_vel[:3]
             G = np.zeros((6, 12))
             for leg, foot in enumerate(ref.preview_feet[k]):
                 sl = slice(leg*3, leg*3 + 3)
@@ -117,7 +119,8 @@ class PreviewMPC(ForceMPC):
 
     dt = .06
 
-    def __init__(self, model, *, mu, horizon):
+    def __init__(self, model, *, mu, horizon, preview_min_n=PREVIEW_MIN_N):
+        self.preview_min_n = np.asarray(preview_min_n, dtype=float)
         self.horizon = horizon
         super().__init__(model, mu=mu)
         h = horizon
@@ -125,6 +128,7 @@ class PreviewMPC(ForceMPC):
         self.failures = 0
         self.times = []
         self.jac = np.empty((3, model.nv))
+        self.preview_data = None
         self.sites = [model.site(f'{leg}_foot').id for leg in ('FL','FR','RL','RR')]
         # Per-node dynamics x_next = A x + B f + affine reference defect.
         A = np.eye(12)
@@ -194,10 +198,32 @@ class PreviewMPC(ForceMPC):
             limit = self.model.actuator_ctrlrange[3*leg:3*leg+3, 1]
             cap[leg] = min(self.mass*9.81*MAX_WEIGHT_SHARE,
                            np.min(.92*limit/(J[2]+self.mu*J[:2].max(axis=0)+1.e-9)))
+        # V4 supplies nominal joint configurations at each prediction node.
+        # Keep the measured Jacobian for the first node.
+        caps = np.broadcast_to(cap,(h,4)).copy()
+        if hasattr(ref, 'preview_joints'):
+            if self.preview_data is None:
+                self.preview_data = mujoco.MjData(self.model)
+            sample = self.preview_data
+            for k in range(1,h):
+                sample.qpos[:3] = ref.preview_pose[k,:3]
+                mujoco.mju_mat2Quat(sample.qpos[3:7],ref.preview_rot[k].ravel())
+                sample.qpos[7:] = ref.preview_joints[k]
+                mujoco.mj_kinematics(self.model,sample)
+                mujoco.mj_comPos(self.model,sample)
+                for leg in np.flatnonzero(scale[k]):
+                    foot = ref.preview_feet[k,leg]
+                    mujoco.mj_jac(self.model,sample,self.jac,None,foot,self.model.site_bodyid[self.sites[leg]])
+                    J = abs(self.jac[:,6+leg*3:9+leg*3])
+                    limit = self.model.actuator_ctrlrange[3*leg:3*leg+3,1]
+                    caps[k,leg] = min(self.mass*9.81*MAX_WEIGHT_SHARE,
+                                      np.min(.92*limit/(J[2]+self.mu*J[:2].max(axis=0)+1.e-9)))
         lower = np.full((h, 4, 5), -np.inf)
         upper = np.zeros_like(lower)
         lower[:, :, 0] = SUPPORT_MIN_N*scale/100.
-        upper[:, :, 0] = scale*cap/100.
+        if hasattr(ref, 'preview_joints'):
+            lower[:, :, 0] = scale*self.preview_min_n/100.
+        upper[:, :, 0] = scale*caps/100.
         lo, hi = np.r_[rhs.ravel(), lower.ravel()], np.r_[rhs.ravel(), upper.ravel()]
         self.q[:12] = -.02**2*100.*self.forces.ravel()
         if self.solver is None:

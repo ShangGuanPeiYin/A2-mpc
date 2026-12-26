@@ -3,7 +3,7 @@ import argparse
 import json
 import sys
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import mujoco
@@ -13,25 +13,51 @@ from scipy.spatial.transform import Rotation
 from .control import WholeBodyController
 from .evaluation import Evaluator
 from .metrics import MotionTrace
-from .model import CONTROL_MU, FRICTION, LEGS, build_model, initialize
+from .lidar import LidarSession, ScanConfig
+from .model import CONTROL_MU, FRICTION, LEGS, build_model, initialize, tread_heights
+from .motor import MotorResponse
+from .latency import Feedback, Timing, TorquePreview, foot_loads
 from .mpc import ForceMPC, PreviewMPC
 from .dynamic import DynamicPlanner
+from .adaptive import AdaptivePlanner, speed_limits
 from .gait_reference import DEFAULT_REFERENCE, load_reference
 from .planner import Planner
 from .terrain import StairModel, TouchdownHeightFilter
 
 
+PLANT_DT = .002
+
+
 def simulate(args):
     # Retain compatibility with pre-QP experiment scripts passing a Namespace.
-    defaults = dict(controller='v2', gait='auto', target_speed=.25, gait_reference=DEFAULT_REFERENCE,
+    defaults = dict(solid=False, fault=None, fault_at=7., terrain=None, lidar_range=2.5, lidar_noise=.002, lidar_dropout=.05,
+                    lidar_seed=42, scene_rise=.20, scene_run=.20, scene_origin=0.,
+                    controller='v2', gait='auto', target_speed=.25, gait_reference=DEFAULT_REFERENCE,
                     mpc_horizon=20, plant_friction=FRICTION, control_mu=None, map_dx=0.,
                     height_bias=0., bias_step=2, refine_height=False,
                     shift_time=Planner.shift_time, swing_time=Planner.swing_time)
     args = argparse.Namespace(**(defaults | vars(args)))
-    v3 = args.controller == 'v3'
+    adaptive = args.controller == 'v4'
+    dynamic = args.controller in ('v3', 'v4')
+    if args.fault and not adaptive:
+        raise ValueError("Fault injection requires V4")
+    if adaptive and args.terrain == 'scene':
+        raise ValueError('V4 requires LiDAR')
+    scanning = dynamic if args.terrain is None else args.terrain == 'lidar'
+    if scanning and (not dynamic or args.map_dx or args.height_bias or args.refine_height):
+        raise ValueError("LiDAR requires V3 or V4 without map bias or contact-based height refinement")
+    timing = Timing.resolve(args, PLANT_DT, scanning)
     if args.control_mu is None:
-        args.control_mu = .32 if v3 else CONTROL_MU
-    model = build_model(steps=args.steps, dt=.002)
+        args.control_mu = .32 if dynamic else CONTROL_MU
+    if not np.isscalar(args.scene_rise) and not scanning:
+        raise ValueError("Variable physical rises require LiDAR")
+    scene = dict(rise=args.scene_rise, run_m=args.scene_run, origin=args.scene_origin)
+    if args.solid:
+        if not scanning:
+            raise ValueError('Solid scene requires LiDAR')
+        scene['solid'] = True
+    model = build_model(steps=args.steps, dt=PLANT_DT, **scene)
+    motor = MotorResponse(model.nu, model.opt.timestep, timing.delay_ms, timing.tau_ms)
     data = mujoco.MjData(model)
     base = np.array([-1. + args.dx, args.dy, .43])
     rotation = Rotation.from_euler('z', args.yaw_deg, degrees=True).as_matrix()
@@ -40,7 +66,7 @@ def simulate(args):
     feet = np.column_stack((offsets, np.zeros(4))) @ rotation.T + base
     feet[:, 2] = .032
     initialize(model, data, base, rotation, feet)
-    stair = StairModel.from_scene(model, data, args.steps)
+    stair = None if scanning else StairModel.from_scene(model, data, args.steps)
     if args.plant_friction != FRICTION:
         model.geom_friction[:, 0] = args.plant_friction
     if args.map_dx or args.height_bias:
@@ -49,18 +75,34 @@ def simulate(args):
                          for s in stair.surfaces)
         stair = replace(stair, surfaces=surfaces)
     estimator = TouchdownHeightFilter() if args.refine_height else None
-    filters = [TouchdownHeightFilter() for _ in LEGS] if estimator and v3 else None
+    filters = [TouchdownHeightFilter() for _ in LEGS] if estimator and dynamic else None
     corrections = []
-    planning_geometry = build_model(steps=args.steps, surfaces=stair.surfaces)
-    if v3:
+    # Sensor mode uses a completely separate, terrain-free dynamics model.
+    robot = build_model(steps=0, robot_only=True) if scanning else model
+    state = mujoco.MjData(robot) if scanning else data
+    preview = None
+    lidar = None
+    if scanning:
+        extension_times = []
+        config = ScanConfig(args.lidar_range, args.lidar_noise, args.lidar_dropout, args.lidar_seed)
+        lidar = LidarSession(config, args.out, map_delay_ms=timing.map_ms)
+        feedback = Feedback(round(timing.feedback_ms/(1000*PLANT_DT)))
+        if timing.compensate:
+            preview = TorquePreview(timing, PLANT_DT, robot.actuator_ctrlrange[:, 1])
+            prediction_ms = []
+        foot_index = {model.geom(f'{leg}_foot_collision').id: i for i, leg in enumerate(LEGS)}
+    if dynamic:
         prior = load_reference(args.gait_reference, args.target_speed)
-        mpc = PreviewMPC(model, mu=args.control_mu, horizon=args.mpc_horizon)
+        mpc = PreviewMPC(robot, mu=args.control_mu, horizon=args.mpc_horizon)
     else:
         mpc = ForceMPC(model, mu=args.control_mu)
-    wbc = WholeBodyController(model, dynamics=args.dynamics, mu=args.control_mu)
+    wbc = WholeBodyController(robot, dynamics=args.dynamics, mu=args.control_mu,
+                              joint_speeds=speed_limits(robot) if adaptive else None)
     ev = Evaluator(model, data, args.out)
     settings = dict(controller=args.controller, steps=args.steps, dx_m=args.dx, dy_m=args.dy, yaw_deg=args.yaw_deg,
                     timestep_s=model.opt.timestep, mpc_period_s=mpc.period,
+                    motor_delay_ms=timing.delay_ms, motor_tau_ms=timing.tau_ms,
+                    motor_delay_steps=motor.delay_steps, motor_alpha=motor.alpha,
                     mpc_horizon_s=mpc.horizon*mpc.dt,
                     dynamics="pinocchio" if wbc.pin_model is not None else "mujoco",
                     terrain_source="biased_map" if args.map_dx or args.height_bias else "scene_ground_truth",
@@ -68,28 +110,81 @@ def simulate(args):
                     map_dx_m=args.map_dx, height_bias_m=args.height_bias, bias_step=args.bias_step,
                     shift_time_s=args.shift_time, swing_time_s=args.swing_time,
                     refine_height=args.refine_height)
-    if v3:
+    if dynamic:
         settings.pop("shift_time_s")
         settings.pop("swing_time_s")
         settings.update(gait=args.gait, target_speed=args.target_speed, gait_reference=str(args.gait_reference))
+    settings["physical_scene"] = scene
+    if scanning:
+        settings.update(terrain_source="lidar_xyz", lidar=asdict(config), timing=asdict(timing))
+        if timing.feedback_ms:
+            settings["state_source"] = "delayed_simulator_ground_truth"
+    if adaptive:
+        settings.update(fault=args.fault, fault_at_s=args.fault_at)
     (ev.out / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
-    foot_ids = [model.site(leg + '_foot').id for leg in LEGS]
-    root = model.body('base_link').id
+    foot_ids = [robot.site(leg + '_foot').id for leg in LEGS]
+    root = robot.body('base_link').id
     reason = 'simulation time limit'
     last_stage = None
-    if v3:
-        trace = MotionTrace()
+    planning_times = []
+    tick_times = []
+    if dynamic:
+        trace = MotionTrace(speed_limits(robot))
     planner = None
+    hold_since = None
+    hold_verified = False
+    consecutive_mpc_failures = 0
     try:
-        if v3:
-            planner = DynamicPlanner(stair, feet, base, model=planning_geometry, speed=args.target_speed,
+        if scanning:
+            stair = lidar.update(model, data)
+        planning_geometry = build_model(steps=stair.steps, surfaces=stair.surfaces)
+        if dynamic:
+            planner_type = AdaptivePlanner if adaptive else DynamicPlanner
+            started = time.perf_counter()
+            planner = planner_type(stair, feet, base, model=planning_geometry, speed=args.target_speed,
                                      gait=args.gait, prior=prior, horizon=args.mpc_horizon)
+            planning_times.append(time.perf_counter()-started)
         else:
             planner = Planner(stair, feet, base, model=planning_geometry)
             planner.shift_time = args.shift_time
             planner.swing_time = args.swing_time
         while data.time < args.timeout:
-            measured_feet = data.site_xpos[foot_ids].copy()
+            tick_start = time.perf_counter()
+            if scanning:
+                state.time = data.time
+                measurement = feedback.sample(data.qpos, data.qvel, foot_loads(model, data, foot_index))
+                fault = args.fault if data.time >= args.fault_at else None
+                updated = stair
+                if not adaptive or not planner.braking:
+                    try:
+                        if fault != 'dropout':
+                            updated = lidar.update(model, data)
+                        if adaptive and data.time - lidar.log[-1][0] > 3*config.period + 1e-8:
+                            planner.request_hold('LiDAR scan timeout')
+                        if fault == 'planner-timeout':
+                            planner.request_hold('planning deadline exceeded')
+                    except RuntimeError as exc:
+                        if not adaptive:
+                            raise
+                        planner.request_hold(str(exc))
+                if updated is not stair:
+                    begin = time.perf_counter()
+                    candidate = build_model(steps=updated.steps, surfaces=updated.surfaces)
+                    planner.extend(updated, candidate)
+                    if not adaptive or not planner.braking:
+                        stair, planning_geometry = updated, candidate
+                    planning_times.append(time.perf_counter()-begin)
+                    extension_times.append(1000*planning_times[-1])
+                measured_loads = measurement[2]
+                if preview:
+                    begin = time.perf_counter()
+                    measurement = preview.predict(planning_geometry, measurement)
+                    prediction_ms.append(1000*(time.perf_counter()-begin))
+                state.qpos[:], state.qvel[:], loads = measurement
+                mujoco.mj_forward(robot, state)
+            else:
+                loads = ev.support_force
+            measured_feet = state.site_xpos[foot_ids].copy()
             if filters:
                 for leg, sid, target in planner.landings():
                     refined = filters[leg].observe(data.time, stair, leg, sid, target,
@@ -99,7 +194,7 @@ def simulate(args):
                                                 after_m=refined.surfaces[sid].z))
                         stair = refined
                         planner.correct_height(stair, build_model(steps=args.steps, surfaces=stair.surfaces), sid)
-            if (estimator and not v3 and planner.phase == 'swing'
+            if (estimator and not dynamic and planner.phase == 'swing'
                     and data.time-planner.start > .75*planner.swing_time):
                 leg, sid = planner.leg, planner.target_id
                 refined = estimator.observe(data.time, stair, leg, sid, planner.target,
@@ -109,30 +204,57 @@ def simulate(args):
                                             after_m=refined.surfaces[sid].z))
                     stair = refined
                     planner.set_geometry(stair, build_model(steps=args.steps, surfaces=stair.surfaces))
-            support = stair.associate_contacts(measured_feet, ev.support_force >= 1.)
-            ref = planner.update(data.time, measured_feet, data.xpos[root].copy(), support, ev.support_force)
-            forces = mpc.compute(data, ref)
+            # Predict unloading, but never confirm a foothold solely from a simulation.
+            confirmed = loads >= 1.
+            if preview:
+                confirmed &= measured_loads >= 1.
+            support = stair.associate_contacts(measured_feet, confirmed)
+            ref = planner.update(state.time, measured_feet, state.xpos[root].copy(), support, loads)
+            if adaptive:
+                previous = len(mpc.times)
+            forces = mpc.compute(state, ref)
+            if adaptive and len(mpc.times) > previous:
+                consecutive_mpc_failures = (consecutive_mpc_failures+1
+                                            if mpc.status.startswith('fallback') else 0)
+                if consecutive_mpc_failures >= 3:
+                    planner.request_hold('consecutive MPC failures')
             begin = time.perf_counter()
-            torque = wbc.compute(data, ref.feet, ref.foot_vel, ref.foot_acc,
+            torque = wbc.compute(state, ref.feet, ref.foot_vel, ref.foot_acc,
                                  ref.base_pos, ref.base_rot, ref.base_vel, ref.stance, forces,
                                  loading=ref.loading, base_acc=ref.base_acc)
             elapsed = time.perf_counter()-begin
             if not np.all(np.isfinite(torque)):
                 raise RuntimeError('non-finite torque')
-            data.ctrl[:] = torque
+            # Keep the same schedule and scoring clock with or without prediction.
+            command = preview.command(torque) if preview else torque
+            data.ctrl[:] = motor.step(command)
+            tick_times.append(time.perf_counter()-tick_start)
             mujoco.mj_step(model, data)
             # Refresh positions and contact loads at the new time for planning and evaluation.
             mujoco.mj_forward(model, data)
             swing = np.flatnonzero(~ref.stance)
-            failure = ev.update(data, swing_legs=swing if v3 else None, swing_leg=int(swing[0]) if len(swing) else None,
+            failure = ev.update(data, swing_legs=swing if dynamic else None, swing_leg=int(swing[0]) if len(swing) else None,
                                 targets=ref.feet, phase=ref.stage, planned_leg=ref.leg, target_surface=ref.target_id,
                                 solver_status=mpc.status, zero_command=ref.done)
-            if v3:
-                trace.append(data, ref, ev, elapsed)
+            if dynamic:
+                trace.append(data, ref, ev, elapsed, command, torque)
             if args.verbose and (last_stage != (ref.stage, ref.leg, ref.target_id)):
                 print(f'{data.time:7.3f} {ref.stage} leg={ref.leg} surface={ref.target_id} '
                       f'base={data.xpos[root].round(3)} supports={ev.support_ids}', flush=True)
                 last_stage = (ref.stage, ref.leg, ref.target_id)
+            if adaptive and planner.braking and not failure:
+                stable = (ref.done and np.all(ev.support_force >= 6.)
+                          and np.linalg.norm(data.qvel[:3]) < .05
+                          and np.linalg.norm(data.qvel[3:6]) < .10)
+                if not stable:
+                    hold_since = None
+                elif hold_since is None:
+                    hold_since = data.time
+                elif data.time-hold_since >= 2.-1e-8:
+                    hold_verified = True
+                    reason = 'held: '+planner.hold_reason
+                    break
+                continue
             if failure or ev.success:
                 reason = failure
                 break
@@ -140,22 +262,72 @@ def simulate(args):
         reason = str(err)
     if estimator:
         (ev.out / "corrections.json").write_text(json.dumps(corrections, indent=2)+"\n")
-    extra = trace.finish(ev.out, mpc) if v3 else None
-    if v3 and planner is not None:
+    extra = trace.finish(ev.out, mpc) if dynamic else None
+    if dynamic and planner is not None:
         extra.update(crawl_fallback=planner.fallback_used, landing_replans=planner.replans, release_delay_s=planner.delayed_ticks*planner.dt,
                      touchdown_recoveries=planner.recoveries)
+    if lidar is not None:
+        extra.update(lidar.finish())
+        if extension_times:
+            extra.update(extension_p50_ms=float(np.median(extension_times)),
+                         extension_max_ms=max(extension_times))
+    if dynamic:
+        extra.update(motor_delay_ms=timing.delay_ms, motor_tau_ms=timing.tau_ms)
+        if scanning:
+            extra.update(feedback_delay_ms=timing.feedback_ms, map_delay_ms=timing.map_ms,
+                         delay_compensation=timing.compensate)
+        if preview and prediction_ms:
+            extra.update(prediction_p95_ms=float(np.percentile(prediction_ms, 95)))
+    if dynamic:
+        for label, times in [('planning', planning_times), ('tick',tick_times),
+                             ('prediction',np.asarray(prediction_ms)*.001 if preview else [])]:
+            if len(times):
+                for q in (50,95,99,100):
+                    extra[f'{label}_p{q}_ms'] = np.percentile(times,q)*1000
+        if adaptive:
+            extra.update(hold_verified=hold_verified, hold_reason=getattr(planner,'hold_reason',None))
+        if adaptive and planner is not None:
+            extra.update(optimizations=planner.optimizations, retimings=planner.retimings,
+                         planned_max_speed_ratio=planner.plan_speed, planned_min_joint_margin_rad=planner.plan_margin,
+                         planned_min_nosing_m=planner.plan_toe,
+                         planned_clearance_below_15mm=planner.clearance_warning,
+                         schedule=[dict(mode=s.mode,duration_s=s.ticks*PLANT_DT) for s in planner.strides])
     summary = ev.finish(data, reason=reason, extra=extra)
     print(summary, flush=True)
     return bool(ev.success and reason is None)
 
 
 def add_controller_options(parser):
-    parser.add_argument('--controller', choices=('v2','v3'), default='v2')
+    parser.add_argument('--delay-profile', choices=('reference', 'stress', 'manual'),
+                        help='V3 LiDAR defaults to reference, explicit motor-only runs retain manual mode')
+    parser.add_argument('--delay-compensation', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--feedback-delay-ms', type=float, help='Age of base/joint state and measured loads')
+    parser.add_argument('--map-delay-ms', type=float, help='Online map delivery lag after initial scan')
+    parser.add_argument('--estimated-delay-ms', type=float, help='Controller command transport estimate')
+    parser.add_argument('--estimated-tau-ms', type=float, help='Controller motor time constant estimate')
+    parser.add_argument('--motor-delay-ms', type=float,
+                        help='Plant torque command delay in multiples of 2 ms')
+    parser.add_argument('--motor-tau-ms', type=float,
+                        help='First-order torque time constant in ms, 0 bypasses filtering')
+    parser.add_argument('--terrain', choices=('scene', 'lidar'),
+                        help='V3 uses LiDAR by default. Use scene for ground-truth comparisons or V2.')
+    parser.add_argument('--lidar-range', type=float, default=2.5)
+    parser.add_argument('--lidar-noise', type=float, default=.002, help='Range noise standard deviation (m)')
+    parser.add_argument('--lidar-dropout', type=float, default=.05)
+    parser.add_argument('--lidar-seed', type=int, default=42)
+    parser.add_argument('--controller', choices=('v2','v3','v4'), default='v3')
     parser.add_argument('--gait', choices=('auto','continuous-crawl','dynamic-walk','dynamic-trot'), default='auto')
     parser.add_argument('--target-speed', type=float, default=.25)
     parser.add_argument('--gait-reference', type=Path, default=DEFAULT_REFERENCE)
     parser.add_argument('--mpc-horizon', type=int, default=20)
     parser.add_argument('--control-mu', type=float)
+
+
+def check_motor_options(parser, args):
+    try:
+        return Timing.resolve(args, PLANT_DT, args.controller != "v2" and args.terrain != "scene")
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 def main():
@@ -176,9 +348,51 @@ def main():
     parser.add_argument('--height-bias', type=float, default=0., help="Perceived height error in metres")
     parser.add_argument('--bias-step', type=int, default=2)
     parser.add_argument('--refine-height', action='store_true', help="Use touchdown to refine tread heights")
+    parser.add_argument('--solid', action='store_true', help='Fill physical stairs down to ground (simulator only)')
+    parser.add_argument('--scene-origin', type=float, default=0.)
+    heights = parser.add_mutually_exclusive_group()
+    heights.add_argument('--scene-rise', type=float, default=.20)
+    heights.add_argument('--scene-rises', type=float, nargs='+', metavar='M',
+                         help='One positive physical rise per tread, in metres, bottom to top')
+    heights.add_argument('--scene-rise-range', type=float, nargs=2, metavar=('MIN', 'MAX'),
+                         help='Sample independent uniform physical rises in metres')
+    parser.add_argument('--scene-seed', type=int, default=None, help='Terrain RNG seed (default 0)')
+    parser.add_argument('--scene-run', type=float, default=.20)
+    parser.add_argument('--fault', choices=('dropout', 'planner-timeout'))
+    parser.add_argument('--fault-at', type=float, default=7., help='Time of injected fault in seconds')
     args = parser.parse_args()
+    if args.fault and (args.controller != 'v4' or not np.isfinite(args.fault_at) or args.fault_at < 0):
+        parser.error('Faults require V4 and a nonnegative start time')
+    check_motor_options(parser, args)
+    if args.terrain is None:
+        args.terrain = 'lidar' if args.controller != 'v2' else 'scene'
+    if args.controller == 'v4' and args.terrain != 'lidar':
+        parser.error('V4 requires LiDAR')
+    if args.terrain == 'lidar':
+        if args.controller == 'v2' or args.refine_height or args.map_dx or args.height_bias:
+            parser.error('Use --controller v3 or v4 for LiDAR without map bias or touchdown refinement')
+        if args.out is None:
+            args.out = Path('results/a2_stairs/v4/standard' if args.controller == 'v4' else 'results/a2_stairs/lidar/standard')
+    if args.scene_rises is not None:
+        args.scene_rise = args.scene_rises
+    if args.scene_rise_range is not None:
+        lo, hi = args.scene_rise_range
+        if not (0 < lo < hi and np.isfinite(hi)) or (args.scene_seed is not None and args.scene_seed < 0):
+            parser.error('Expected 0 < MIN < MAX, finite bounds and a nonnegative scene seed')
+        rng = np.random.default_rng(args.scene_seed or 0)
+        args.scene_rise = rng.uniform(lo, hi, args.steps).tolist()
+    elif args.scene_seed is not None:
+        parser.error('--scene-seed requires --scene-rise-range')
+    if (args.scene_rise, args.scene_run, args.scene_origin) != (.2, .2, 0.) and args.terrain != 'lidar':
+        parser.error('Custom physical scenes require --terrain lidar')
+    try:
+        tread_heights(args.steps, args.scene_rise)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if not np.isfinite([args.scene_run, args.scene_origin]).all() or args.scene_run <= 0:
+        parser.error('Expected finite scene parameters with positive run')
     if args.out is None:
-        args.out = Path('results/a2_stairs/v3/standard' if args.controller == 'v3' else 'results/a2_stairs/standard')
+        args.out = Path('results/a2_stairs/v3/standard' if args.controller != 'v2' else 'results/a2_stairs/standard')
     if not np.all(np.isfinite([args.shift_time, args.swing_time])) or min(args.shift_time, args.swing_time) <= 0:
         parser.error("phase durations must be finite and positive")
     if args.height_bias and not 1 <= args.bias_step <= args.steps:
