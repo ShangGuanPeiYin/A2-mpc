@@ -17,6 +17,7 @@ from .model import CONTROL_MU, FRICTION, LEGS, build_model, initialize
 from .mpc import ForceMPC, PreviewMPC
 from .dynamic import DynamicPlanner
 from .gait_reference import DEFAULT_REFERENCE, load_reference
+from .outputs import new_run, simulation_files
 from .planner import Planner
 from .terrain import StairModel, TouchdownHeightFilter
 
@@ -205,8 +206,6 @@ def main():
         from .ppo import load_policy
         from .tuning import Tuner
         tuner = Tuner(load_policy(args.policy), args.policy)
-    if args.out is None:
-        args.out = Path('results/a2_stairs/v3/standard' if args.controller == 'v3' else 'results/a2_stairs/standard')
     if not np.all(np.isfinite([args.shift_time, args.swing_time])) or min(args.shift_time, args.swing_time) <= 0:
         parser.error("phase durations must be finite and positive")
     if args.height_bias and not 1 <= args.bias_step <= args.steps:
@@ -217,6 +216,10 @@ def main():
         parser.error("--control-mu must be positive and no greater than nominal friction")
     if args.plant_friction <= 0 or not np.all(np.isfinite([args.plant_friction, args.height_bias, args.map_dx])):
         parser.error("test parameters must be finite and friction positive")
+    if args.out is None:
+        args.out = new_run(f'{args.controller}_run')
+    elif simulation_files(args.out):
+        parser.error('existing simulation outputs in --out, choose a new directory')
     return 0 if simulate(args, tuner) else 1
 
 

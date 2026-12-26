@@ -7,6 +7,11 @@ from pathlib import Path
 import subprocess
 import sys
 
+if __package__:
+    from .outputs import new_run
+else:  # Also support python a2_stairs/validation.py from the worktree root.
+    from outputs import new_run
+
 
 def trials(speed):
     for value in [.15, .20, .25, .30]:
@@ -60,11 +65,14 @@ def run(root, trial):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--out", type=Path)
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--target-speed", type=float, default=.30)
     args = p.parse_args()
-    args.out.mkdir(parents=True)
+    if args.out is None:
+        args.out = new_run('v3_validation')
+    else:
+        args.out.mkdir(parents=True)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         rows = dict(pool.map(lambda trial: run(args.out, trial), trials(args.target_speed)))
     (args.out / "validation.json").write_text(json.dumps(rows, indent=2)+"\n")

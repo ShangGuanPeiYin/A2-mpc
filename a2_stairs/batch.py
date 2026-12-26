@@ -10,7 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import mkdtemp
 
+from .outputs import new_run, simulation_files
 from .run import add_controller_options
 from .validation import acceptance
 
@@ -26,6 +28,16 @@ def run_case(inputs):
             raise ValueError(f"Requested case does not match stored settings in {out}")
         result = json.loads((out / "summary.json").read_text())
         return dict(case=label, dx_m=dx, dy_m=dy, yaw_deg=yaw, **result)
+    if resume:
+        # A retry belongs to the same case. Preserve partial simulator outputs
+        # without moving unrelated files or any already-completed case.
+        partial = simulation_files(out)
+        if (out / "run.log").exists():
+            partial.append(out / "run.log")
+        if partial:
+            archive = Path(mkdtemp(prefix="interrupted_", dir=out))
+            for file in partial:
+                file.rename(archive / file.name)
     cmd = [sys.executable, "-m", "a2_stairs.run", "--steps", str(steps),
            "--dx", str(dx), "--dy", str(dy), "--yaw-deg", str(yaw), "--out", str(out), *options]
     env = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
@@ -44,7 +56,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--steps", type=int, default=20)
     p.add_argument("--jobs", type=int, default=1)
-    p.add_argument("--out", required=True, type=Path, help="New output directory")
+    p.add_argument("--out", type=Path, help="New output directory")
     p.add_argument("--resume", action="store_true", help="Resume interrupted cases with the same code and settings")
     add_controller_options(p)
     args = p.parse_args()
@@ -52,7 +64,12 @@ def main():
         p.error("Expected 1..20 steps and at least one job")
     if not .08 <= args.target_speed <= .30 or not 4 <= args.mpc_horizon <= 60:
         p.error("Expected speed 0.08..0.30 m/s and 4..60 nodes")
-    args.out.mkdir(parents=True, exist_ok=args.resume)
+    if args.out is None:
+        if args.resume:
+            p.error("--resume requires the original --out directory")
+        args.out = new_run(f"{args.controller}_batch")
+    else:
+        args.out.mkdir(parents=True, exist_ok=args.resume)
     with (args.out / ".batch.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from .run import make_parser, simulate
+from .outputs import new_run
 from .tuning import Tuner
 
 CASES = {
@@ -62,7 +63,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--policy', type=Path, required=True)
-    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--out', type=Path)
     parser.add_argument('--stage', type=int, choices=range(len(STAGES)), default=0)
     mode_options(parser)
     args = parser.parse_args()
@@ -70,7 +71,10 @@ def main():
         parser.error('short runs only support stage 0')
     torch.set_num_threads(1)
     policy = load_policy(args.policy)
-    args.out.mkdir(parents=True)
+    if args.out is None:
+        args.out = new_run('rl_mpc_eval')
+    else:
+        args.out.mkdir(parents=True)
     result = dict(stage=args.stage, mode=args.mode, checkpoint_sha256=digest(args.policy), cases={})
     for case in required(args.stage):
         row = run_episode(policy, args.policy, args.mode, case, args.out/case)

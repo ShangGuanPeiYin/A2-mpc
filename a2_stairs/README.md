@@ -16,12 +16,17 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 
 python -m a2_stairs.model
 python -m unittest discover -s a2_stairs -t . -p 'test_*.py'
-python -m a2_stairs.run --steps 20 --dynamics pinocchio --out results/a2_stairs/standard
-python -m a2_stairs.replay results/a2_stairs/standard --speed 4
-python -m a2_stairs.batch --steps 20 --jobs 4 --out results/a2_stairs/grid
+run="logs/v2_run/$(date -u +%Y%m%dT%H%M%S.%NZ)"
+python -m a2_stairs.run --steps 20 --dynamics pinocchio --out "$run"
+python -m a2_stairs.replay "$run" --speed 4
+python -m a2_stairs.batch --steps 20 --jobs 4
 ```
 
-单次运行用 `--steps 1` 和 `--steps 4` 可分别复现单级转换和连续换级。起步偏差由 `--dx`、`--dy`（米）和 `--yaw-deg`（度）设置。`--verbose` 打印每次换相。批跑默认使用新的输出目录，执行 3×3×3 组组合，每例保存测量轨迹。任何一例失败，批跑返回非零退出码。如批跑被打断，可用相同代码、相同步数和相同输出目录追加 `--resume`，保留已生成汇总的试验，从起点重跑中断的试验。
+仿真、批跑、扰动验证、PPO 训练和独立验收省略 `--out` 时，会在工作树根目录的 `logs/<实验名>/<UTC 时间>_<唯一后缀>/` 下创建目录并打印路径。显式指定 `--out` 时请使用新的运行目录。回放视频默认与原始轨迹保存在一起。日志与模型不提交到 Git。
+
+单次运行用 `--steps 1` 和 `--steps 4` 可分别复现单级转换和连续换级。起步偏差由 `--dx`、`--dy`（米）和 `--yaw-deg`（度）设置。`--verbose` 打印每次换相。批跑默认使用新的输出目录，执行 3×3×3 组组合，每例保存测量轨迹。任何一例失败，批跑返回非零退出码。如批跑被打断，可用相同代码、相同步数和相同输出目录追加 `--resume`，保留已生成汇总的试验，将中断试验的部分输出保留在该案例的 `interrupted_*/` 子目录，再从起点重跑该例。
+
+旧批跑归档中的 `options.json` 可能仍记录迁移前工作树的绝对路径。若 `--resume` 校验发现配置不一致，请在新目录重新运行，保留原始记录和校验规则。
 
 ## V3 在线调权与 PPO 训练
 
@@ -30,16 +35,17 @@ python -m a2_stairs.batch --steps 20 --jobs 4 --out results/a2_stairs/grid
 ```bash
 source .venv-a2/bin/activate
 export CUDA_VISIBLE_DEVICES="" OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=1
-python -m a2_stairs.train_tuning --device cpu --short --updates 2 --max-steps 3000 --wall-seconds 1800 --disk-mb 1024 --out results/a2_stairs/short_01
-python -m a2_stairs.eval_tuning --policy results/a2_stairs/short_01/latest.pt --short --out results/a2_stairs/short_eval_01
+run="logs/rl_mpc/short_$(date -u +%Y%m%dT%H%M%S.%NZ)"
+python -m a2_stairs.train_tuning --device cpu --short --updates 2 --max-steps 3000 --wall-seconds 1800 --disk-mb 1024 --out "$run/train"
+python -m a2_stairs.eval_tuning --policy "$run/train/latest.pt" --short --out "$run/eval"
 ```
 
-正式 CPU 任务使用独立 tmux 会话。每次换用新 ID，启动脚本会拒绝重复目录和同仓库中由该脚本并发启动的任务。
+正式 CPU 任务使用独立 tmux 会话。省略 ID 时脚本按 UTC 时间自动生成。显式指定时每次换用带时间的新 ID，启动脚本会拒绝重复目录和同仓库中由该脚本并发启动的任务。
 
 ```bash
 id="a2_cpu_$(date -u +%Y%m%dT%H%M%SZ)"
 tmux new-session -d -s "$id" -c "$PWD" "bash scripts/train_tuning_cpu.sh $id"
-run="results/a2_stairs/rl_mpc/$id"
+run="logs/rl_mpc/$id"
 cat "$run/status"
 tail -f "$run/console.log"
 ```
@@ -63,10 +69,10 @@ tail -f "$run/console.log"
 以下命令分别测试地形误差、物理摩擦、组合扰动和缩短步态时间，建议使用独立输出目录。
 
 ```bash
-python -m a2_stairs.run --steps 4 --height-bias .015 --bias-step 2 --refine-height --out results/a2_stairs/height
-python -m a2_stairs.run --steps 20 --plant-friction .45 --out results/a2_stairs/friction
-python -m a2_stairs.run --steps 20 --plant-friction .45 --map-dx .02 --height-bias .015 --bias-step 9 --yaw-deg 5 --refine-height --out results/a2_stairs/combined
-python -m a2_stairs.run --steps 20 --shift-time .528 --swing-time .624 --out results/a2_stairs/fast
+python -m a2_stairs.run --steps 4 --height-bias .015 --bias-step 2 --refine-height
+python -m a2_stairs.run --steps 20 --plant-friction .45
+python -m a2_stairs.run --steps 20 --plant-friction .45 --map-dx .02 --height-bias .015 --bias-step 9 --yaw-deg 5 --refine-height
+python -m a2_stairs.run --steps 20 --shift-time .528 --swing-time .624
 ```
 
 `--map-dx` 和 `--height-bias` 只改变规划器收到的踏面，单位为米。物理楼梯不动。`--plant-friction` 只改变物理接触。可用 `--control-mu .32` 单独收紧 MPC 和 WBC 的摩擦约束，控制器不读取物理摩擦参数。可选的 `--refine-height` 使用摆腿末段足中心和载荷反馈，要求触点接近目标且远离边缘，持续 12 ms 高度一致，偏差在 6 至 25 mm 之间。每级最多修正一次，更新规划碰撞场景并保存 `corrections.json`。它无法预防首次触地之前的碰撞，也未估计水平偏移。仿真仍使用真实机身状态，未验证实机实时性。
@@ -76,11 +82,11 @@ python -m a2_stairs.run --steps 20 --shift-time .528 --swing-time .624 --out res
 基线为提交 `60c6cbc` 的原控制器。使用相同的评估器重跑两组网格，避免从 30 Hz CSV 推测单周期峰值。以下命令从仓库根目录执行，先激活环境并设置上述线程变量。
 
 ```bash
-mkdir -p results/a2_stairs
+mkdir -p logs/comparison
 baseline=$(mktemp -d)
 git archive 60c6cbc a2_stairs | tar -x -C "$baseline"
 cp a2_stairs/evaluation.py "$baseline/a2_stairs/"
-out=$(mktemp -d "$PWD/results/a2_stairs/comparison.XXXXXX")
+out=$(mktemp -d "$PWD/logs/comparison/$(date -u +%Y%m%dT%H%M%SZ)_XXXXXX")
 (cd "$baseline" && python -m a2_stairs.batch --jobs 6 --out "$out/original")
 python -m a2_stairs.batch --jobs 6 --out "$out/qp"
 python -m a2_stairs.compare "$out/original" "$out/qp" --out "$out"

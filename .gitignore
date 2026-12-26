@@ -31,4 +31,5 @@ AGENTS.md
 
 # Reproducible stair trials and the optional local controller environment
 results/a2_stairs/
+/logs/
 .venv-a2/

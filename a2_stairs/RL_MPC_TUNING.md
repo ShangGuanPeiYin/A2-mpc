@@ -2,7 +2,7 @@
 
 Reinforcement Learning-Based Online MPC Tuning for Quadrupedal Locomotion
 
-工作分支 `rl-mpc-tuning`。本文是仿真研究计划。B0 表示当前控制器快照，T1 表示第一阶段调参实验，沿用原项目 V2、V3 的控制器命名。以下新接口、超参数和实验规模均为设计建议。
+工作分支 `rl-based-mpc`。本文是仿真研究计划。B0 表示当前控制器快照，T1 表示第一阶段调参实验，沿用原项目 V2、V3 的控制器命名。以下新接口、超参数和实验规模均为设计建议。
 
 ## 1. 目标与控制流程
 
@@ -59,7 +59,6 @@ flowchart TD
 ## 2. 冻结基线与复现
 
 - 可直接检出的 MPC 基线为 `34048a6326f2d87043b174c98c357e9f4468c446`，含创建分支时工作区的全部 20 项修改。
-- 本机仓库同级目录 `A2-mpc-baseline-8U0RkV/` 保存 source.tar、head.txt、status.txt 和环境清单。归档覆盖已跟踪与未忽略的未跟踪源码，不含 Git 历史、虚拟环境和忽略的结果。source.tar 的 SHA-256 为 `b15cd0063b18ccf85e8f61256f3a6d72d9ebe1a633cf3ca4db85afb6897800d9`。复现时解压到空目录，勿覆盖开发目录。
 - [步态统计](gait_reference.json) SHA-256 为 `58f7c3ac2f2a3d5bac0f9475ba055bdb564db32067bb97bc395af09284f0ba19`。运行和训练使用同一份离线统计。默认入口保留 V2，主实验显式选择 V3、auto、20 级、0.30 m/s、控制摩擦预算 0.32、标称物理摩擦 0.60、预测 20 × 60 ms。
 - 从原仓库根目录运行以下 Bash 命令，激活原环境并在独立临时目录复现。保留每次退出码、标准输出和逐例结果。扰动脚本出现非零时核对失败场景和程序异常，禁止只汇总成功例。
 
@@ -67,22 +66,21 @@ flowchart TD
 (
 set -e
 source "$PWD/.venv-a2/bin/activate"
-archive="$PWD/../A2-mpc-baseline-8U0RkV/source.tar"
-echo "b15cd0063b18ccf85e8f61256f3a6d72d9ebe1a633cf3ca4db85afb6897800d9  $archive" | sha256sum --check
-work=$(mktemp -d /tmp/a2-b0-source-XXXXXXXX)
-tar -xf "$archive" -C "$work"
+mkdir -p "$PWD/logs/b0"
+out=$(mktemp -d "$PWD/logs/b0/$(date -u +%Y%m%dT%H%M%SZ)_XXXXXXXX")
+work=$(mktemp -d)
+git archive 34048a6326f2d87043b174c98c357e9f4468c446 | tar -x -C "$work"
 cd "$work"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 bash scripts/check.sh cpu
 python -B -m unittest discover -s a2_stairs -t . -p 'test_*.py'
-out=$(mktemp -d /tmp/a2-b0-XXXXXXXX)
 echo "输出目录 $out"
 python -m a2_stairs.run --controller v3 --gait auto --steps 20 --target-speed .30 --control-mu .32 --mpc-horizon 20 --out "$out/nominal"
 python -m a2_stairs.validation --target-speed .30 --jobs 1 --out "$out/regression"
 )
 ```
 
-正式实验输出放在独立的 results/a2_stairs/rl_mpc/<run_id>/ 下，保存源码摘要、有效参数、依赖、硬件、线程数、场景清单、随机种子、逐例指标和失败轨迹。计时使用单进程独占测试，批跑只测吞吐。
+正式实验输出放在独立的 `logs/rl_mpc/<含 UTC 时间的运行编号>/` 下，保存源码摘要、有效参数、依赖、硬件、线程数、场景清单、随机种子、逐例指标和失败轨迹。计时使用单进程独占测试，批跑只测吞吐。
 
 ## 3. 闭环集成
 

@@ -2,18 +2,19 @@
 # One fresh, bounded V3 training run. Use tmux for an unattended session.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# != 1 || ! $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
-    echo "Usage: bash scripts/train_tuning_cpu.sh RUN_ID" >&2
+id=${1-a2_cpu_$(date -u +%Y%m%dT%H%M%SZ)}
+if [[ $# -gt 1 || ! $id =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
+    echo "Usage: bash scripts/train_tuning_cpu.sh [RUN_ID]" >&2
     exit 2
 fi
 export CUDA_VISIBLE_DEVICES="" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
 umask 077
-root="$PWD/results/a2_stairs/rl_mpc"
+root="$PWD/logs/rl_mpc"
 mkdir -p "$root"
 exec 9<"$root"
 flock -n 9 || { echo "A CPU training run is already active." >&2; exit 1; }
-run="$root/$1"
+run="$root/$id"
 mkdir "$run"
 echo "$run"
 trap 'rc=$?; printf "finished_utc=%s\nexit_code=%d\n" "$(date -u +%FT%TZ)" "$rc" >> "$run/status"' EXIT

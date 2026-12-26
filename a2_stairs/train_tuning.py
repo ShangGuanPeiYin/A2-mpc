@@ -20,6 +20,7 @@ import torch
 
 from .eval_tuning import CASES, STAGES, TIMEOUT, digest, mode_options, required, run_episode
 from .gait_reference import DEFAULT_REFERENCE
+from .outputs import new_run
 from .metrics import unplanned_loss
 from .ppo import HYPER, VERSION, PPO
 from .tuning_reward import FIELDS, calibrate, integrate, measurements
@@ -270,7 +271,7 @@ class Training:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--out', type=Path)
     parser.add_argument('--resume', type=Path)
     parser.add_argument('--seed', type=int, default=0)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
@@ -284,7 +285,10 @@ def main():
     args = parser.parse_args()
     if min(args.updates, args.stage_updates, args.max_steps, args.wall_seconds, args.disk_mb, args.eval_every) < 1:
         parser.error('positive budgets and intervals required')
-    args.out.mkdir(parents=True)
+    if args.out is None:
+        args.out = new_run('rl_mpc')
+    else:
+        args.out.mkdir(parents=True)
     train = Training(args)
     directory = Path(__file__).resolve().parent
     revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=directory,
