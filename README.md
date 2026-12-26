@@ -1,3 +1,34 @@
+# A2 上楼时的 MPC 在线调参 · rl-based-mpc
+
+**任务目标**　在已知几何的镂空楼梯上，用 PPO 学习如何调整 V3 的 MPC 代价权重，目标是减少换脚失载，同时满足登顶、速度、净空、力矩和停稳要求。保留原有接触约束和全身控制器。
+
+## 技术路线
+
+```text
+           已实现：V3 规划机身与足端参考、接触时序
+                              │
+               ┌──────────────┴──────────────┐
+               ↓                             ↓
+           关闭策略               策略读取误差和载荷历史
+               │                             │
+         保留原始权重               三组倍率限幅、滤波
+               └──────────────┬──────────────┘
+                              ↓
+           PreviewMPC 求接触力，QP-WBC 求关节力矩
+                              ↓
+       训练时：利用仿真反馈和奖励更新 PPO，保存检查点
+                              ↓
+        待验收：冻结策略，在摩擦与地图扰动下独立评估
+                              ↓
+        交付目标：可加载的策略、配置及逐场景验收记录
+```
+
+[V3 基线](a2_stairs/V3.md) · [研究方案](a2_stairs/RL_MPC_TUNING.md) · [训练入口](a2_stairs/train_tuning.py) · [冻结评估](a2_stairs/eval_tuning.py)
+
+调参策略改变机身高度、横滚与俯仰、水平速度三组权重。能恢复训练或加载检查点并不代表已通过 20 级楼梯验收。
+
+---
+
 # Open-Source MPC + WBIC Quadruped Locomotion Controller
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
