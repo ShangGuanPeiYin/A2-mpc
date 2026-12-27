@@ -9,6 +9,9 @@ from scipy.spatial.transform import Rotation
 
 from .model import CONTROL_MU, MAX_WEIGHT_SHARE, SUPPORT_MIN_N
 
+ALPHA_MIN = 0.5
+ALPHA_MAX = 2.0
+
 
 def skew(r):
     x, y, z = r
@@ -166,8 +169,8 @@ class PreviewMPC(ForceMPC):
     def set_multipliers(self, alpha):
         """Stage quadratic (not residual) weights for the next actual solve."""
         alpha = np.asarray(alpha, dtype=float)
-        if alpha.shape != (3,) or not np.all((.8 <= alpha) & (alpha <= 1.25)):
-            raise ValueError('MPC multipliers outside [0.8, 1.25]')
+        if alpha.shape != (3,) or not np.all((ALPHA_MIN <= alpha) & (alpha <= ALPHA_MAX)):
+            raise ValueError(f'MPC multipliers outside [{ALPHA_MIN}, {ALPHA_MAX}]')
         values = self._base_cost.data[self._slots] * alpha[[0, 1, 1, 2, 2]]
         if not np.array_equal(values, self.cost.data[self._slots]):
             self.cost.data[self._slots] = values

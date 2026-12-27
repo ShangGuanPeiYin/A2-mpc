@@ -8,8 +8,8 @@ import torch
 from torch import nn
 from torch.distributions import Normal
 
-VERSION = 'a2-v3-156-height-rp-xy-10hz-r1'
-HYPER = dict(std=.15, gamma=.99, gae_lambda=.95, clip=.2, lr=.0003, epochs=4, minibatch=64)
+VERSION = 'a2-v3-156-height-rp-xy-10hz-r2'
+HYPER = dict(std=.25, gamma=.99, gae_lambda=.95, clip=.2, lr=.0003, epochs=4, minibatch=64)
 
 
 def normalization(obs):

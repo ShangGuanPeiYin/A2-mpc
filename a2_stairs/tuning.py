@@ -6,19 +6,19 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .mpc import TuningFault
+from .mpc import ALPHA_MAX, ALPHA_MIN, TuningFault
 from .validation import acceptance
 
 
 FRAME = 52
 OBS_DIM = 3*FRAME
 DECIMATION = 50
-LOG_LIMIT = np.log(1.25)
+LOG_LIMIT = np.log(ALPHA_MAX)
 
 
 def filtered_action(offset, raw):
     target = LOG_LIMIT * np.tanh(raw)
-    updated = offset + np.clip(.5*(target-offset), -.08, .08)
+    updated = offset + np.clip(.5*(target-offset), -.16, .16)
     return target, updated
 
 
@@ -92,7 +92,7 @@ class Tuner:
         if raw.shape != (3,) or not np.isfinite(raw).all():
             raise ValueError('invalid policy action')
         target, self.offset = filtered_action(self.offset, raw)
-        requested = np.exp(self.offset).clip(.8, 1.25)
+        requested = np.exp(self.offset).clip(ALPHA_MIN, ALPHA_MAX)
         mpc.set_multipliers(requested)
         self.pending = dict(time=data.time, obs=obs, raw=raw, target=np.exp(target),
                             requested=requested, alpha=mpc.effective.copy(), inference_s=elapsed,

@@ -1,6 +1,7 @@
 """V3 tuning contracts, including actual OSQP updates and fault containment."""
 from contextlib import redirect_stdout
 from io import StringIO
+from itertools import product
 from pathlib import Path
 import tempfile
 import unittest
@@ -40,12 +41,36 @@ class TuningTests(unittest.TestCase):
     def compute(self):
         return self.tuner.compute(self.data, self.ref, self.force, self.mpc)
 
+    def test_filter_target(self):
+        raw = np.array([.25, -1.5, 0.])
+        target, _ = filtered_action(np.array([-.1, .2, .3]), raw)
+        np.testing.assert_array_equal(target, np.log(2.0) * np.tanh(raw))
+
+    def test_saturated_actions_reach_bounds(self):
+        offset = np.zeros(3)
+        raw = np.array([-1.e9, 1.e9, 0.])
+        for _ in range(100):
+            _, offset = filtered_action(offset, raw)
+        np.testing.assert_allclose(np.exp(offset), [.5, 2., 1.], rtol=1.e-14)
+
+    def test_zero_actions_return_to_baseline(self):
+        offset = np.log([.5, 2., 1.2])
+        for _ in range(60):
+            _, nxt = filtered_action(offset, np.zeros(3))
+            self.assertTrue(np.all(nxt * offset > 0.))
+            self.assertTrue(np.all(abs(nxt) < abs(offset)))
+            offset = nxt
+        np.testing.assert_allclose(np.exp(offset), np.ones(3), rtol=1.e-14)
+
     def test_filter_and_matrix(self):
         original = self.mpc.cost.toarray()
+        self.mpc.set_multipliers([.5, 1., 2.])
+        _, first = filtered_action(np.zeros(3), np.array([10., -10., 0.]))
+        np.testing.assert_array_equal(first, [.16, -.16, 0.])
         offset = np.zeros(3)
         for raw in [np.zeros(3)] + [np.array([1.e9, -1.e9, 0.])]*100 + [np.array([-2., 2., 1.])]:
             _, nxt = filtered_action(offset, raw)
-            self.assertLessEqual(abs(nxt-offset).max(), .08+1.e-15)
+            self.assertLessEqual(abs(nxt-offset).max(), .16+1.e-15)
             offset = nxt
             alpha = np.exp(offset)
             self.mpc.set_multipliers(alpha)
@@ -54,7 +79,7 @@ class TuningTests(unittest.TestCase):
             idx = 240 + 12*i + np.array([2, 3, 4, 6, 7])
             expected[idx, idx] *= alpha[[0, 1, 1, 2, 2]]
         np.testing.assert_array_equal(self.mpc.cost.toarray(), expected)
-        for invalid in ([0., 1., 1.], [1., np.nan, 1.], [1., 1., 1.26], [1.]):
+        for invalid in ([.499, 1., 1.], [1., np.nan, 1.], [1., 1., 2.001], [1.]):
             with self.assertRaises(ValueError):
                 self.mpc.set_multipliers(invalid)
         self.mpc.set_multipliers(np.ones(3))
@@ -105,14 +130,19 @@ class TuningTests(unittest.TestCase):
 
     def test_updated_qp_matches_new_solver(self):
         self.mpc.compute(self.data, self.ref)
+        for alpha in [(1.25, .8, 1.2), *product((.5, 2.), repeat=3)]:
+            with self.subTest(alpha=alpha):
+                self._check_updated_qp(alpha)
+
+    def _check_updated_qp(self, alpha):
         solver = self.mpc.solver
         other = PreviewMPC(self.model, mu=.32, horizon=20)
         other.forces[:] = self.mpc.forces
         self.data.time += .02
-        alpha = np.array([1.25, .8, 1.2])
         for controller in (self.mpc, other):
             controller.set_multipliers(alpha)
             controller.compute(self.data, self.ref)
+            np.testing.assert_array_equal(controller.effective, alpha)
             p, d, ep, ed = controller.residuals[-1]
             self.assertLessEqual(p, ep)
             self.assertLessEqual(d, ed)

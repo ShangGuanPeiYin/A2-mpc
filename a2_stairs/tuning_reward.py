@@ -3,6 +3,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .metrics import unplanned_loss
+from .mpc import ALPHA_MAX, ALPHA_MIN
 
 FIELDS = ('velocity_mps', 'orientation_rad', 'height_m', 'slip_mps', 'power_w')
 # Floors avoid amplifying numerical noise during stationary calibration.
@@ -34,30 +35,39 @@ def integrate(motion, tuning, summary, raw, scales, start_x=-1.):
     if not np.allclose(motion['time'], (np.arange(count)+1)*DT, atol=1.e-7, rtol=0):
         raise ValueError('unexpected physics clock')
     if (not np.isfinite(raw).all() or not np.isfinite(scales).all()
-            or not np.all(scales > 0) or not np.all((alpha >= .8) & (alpha <= 1.25))):
+            or not np.all(scales > 0) or not np.all((alpha >= ALPHA_MIN) & (alpha <= ALPHA_MAX))):
         raise ValueError('invalid trajectory/scales')
+    stance, loads, force = motion['stance'], motion['loads'], motion['force']
+    if any(a.shape != (count, 4) for a in (stance, loads, force)):
+        raise ValueError(f'expected contact arrays of shape ({count}, 4)')
+    if not np.isfinite(loads).all() or not np.isfinite(force).all():
+        raise ValueError('nonfinite contact loads or force')
     length = summary['goal_x_m'] - start_x
     if not np.isfinite(length) or length <= 0:
         raise ValueError('invalid route length')
     progress = np.maximum.accumulate(np.clip((motion['pose'][:, 0]-start_x)/length, 0, 1))
-    loss = unplanned_loss(motion['stance'], motion['loads'], motion['force'])
+    loss = unplanned_loss(stance, loads, force)
+    full_load_mask = stance & (loads >= .5)
+    deficit = np.clip((16. - force) / 16., 0., 1.)
+    low_force = -DT * 2. * (deficit**2 * full_load_mask).sum(1)
     normalized = raw/scales
     rates = normalized.copy()
     rates[:, :3] **= 2
     weighted = -DT * rates * np.array([1., .5, .5, 2., .1])
-    physics = np.column_stack((weighted, -5*DT*loss, 2*np.diff(progress, prepend=0.)))
+    physics = np.column_stack((weighted, -1000.*DT*loss, low_force,
+                               2*np.diff(progress, prepend=0.)))
     log_alpha = np.log(alpha)
     delta = np.diff(log_alpha, axis=0, prepend=np.zeros((1, 3)))
     terminal = np.zeros(len(alpha))
     terminal[-1] = 5. if summary['success'] else (
         -2. if summary['reason'] == 'simulation time limit' else -5.)
     terms = np.column_stack((np.add.reduceat(physics, np.arange(0, count, STRIDE), axis=0),
-                             -.02*(log_alpha**2).sum(1), -.1*(delta**2).sum(1), terminal))
+                             -.002*(log_alpha**2).sum(1), -.02*(delta**2).sum(1), terminal))
     if not np.isfinite(terms).all():
         raise ValueError('nonfinite reward')
     edges = np.diff(loss.astype(int), prepend=0, append=0)
     starts, stops = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
     return dict(raw=raw, normalized=normalized, scales=scales, terms=terms, rewards=terms.sum(1),
-                names=np.array((*FIELDS, 'loss', 'progress', 'offset', 'delta', 'terminal')),
+                names=np.array((*FIELDS, 'loss', 'low_force', 'progress', 'offset', 'delta', 'terminal')),
                 loss_events_s=np.column_stack((starts, stops))*DT,
                 longest_loss_s=(stops-starts).max(initial=0)*DT)

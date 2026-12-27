@@ -16,7 +16,7 @@ except ModuleNotFoundError:
 class RewardTest(unittest.TestCase):
     def trajectory(self, n):
         m = dict(time=.002*(np.arange(n)+1), stance=np.ones((n, 4), bool),
-                 loads=np.ones((n, 4)), force=np.ones((n, 4)), pose=np.zeros((n, 7)))
+                 loads=np.ones((n, 4)), force=np.full((n, 4), 16.), pose=np.zeros((n, 7)))
         t = dict(alpha=np.ones(((n+49)//50, 3)))
         summary = dict(goal_x_m=1., success=False, reason='simulation time limit')
         return m, t, summary
@@ -26,12 +26,57 @@ class RewardTest(unittest.TestCase):
         m['pose'][:, 0] = np.r_[.5, .25, .5, np.full(70, .5)]
         m['force'][30] = 0.
         result = integrate(m, t, summary, np.zeros((73, 5)), np.ones(5), start_x=0.)
-        np.testing.assert_allclose(result['rewards'], [.99, -2.])
+        terms = dict(zip(result['names'], result['terms'].T))
+        np.testing.assert_array_equal(terms['loss'], [-2., 0.])
+        np.testing.assert_allclose(terms['low_force'], [-.016, 0.])
+        np.testing.assert_allclose(result['rewards'], [-1.016, -2.])
         np.testing.assert_allclose(result['longest_loss_s'], .002)
         np.testing.assert_allclose(result['loss_events_s'], [[.060, .062]])
         summary.update(success=True, reason='summit')
         reward = integrate(m, t, summary, np.zeros((73, 5)), np.ones(5), start_x=0.)
         self.assertEqual(reward['rewards'][-1], 5.)
+
+    def test_low_force_mask_and_decision_boundary(self):
+        m, t, summary = self.trajectory(51)
+        m['force'][50] = [8., 0., 0., 16.]
+        m['loads'][50, :2] = [.5, .499]
+        m['stance'][50, 2] = False
+        result = integrate(m, t, summary, np.zeros((51, 5)), np.ones(5))
+        terms = dict(zip(result['names'], result['terms'].T))
+        np.testing.assert_allclose(terms['low_force'], [0., -.001])
+        np.testing.assert_array_equal(terms['loss'], [0., 0.])
+
+    def test_nonfinite_contact_data(self):
+        for field, value in (('loads', np.nan), ('force', np.inf)):
+            with self.subTest(field=field):
+                m, t, summary = self.trajectory(51)
+                m[field][-1, 3] = value
+                with self.assertRaisesRegex(ValueError, 'nonfinite contact'):
+                    integrate(m, t, summary, np.zeros((51, 5)), np.ones(5))
+
+    def test_reject_broadcastable_contact_shapes(self):
+        for field in ('stance', 'loads', 'force'):
+            with self.subTest(field=field):
+                m, t, summary = self.trajectory(51)
+                m[field] = m[field][:, :1]
+                with self.assertRaisesRegex(ValueError, 'contact arrays of shape'):
+                    integrate(m, t, summary, np.zeros((51, 5)), np.ones(5))
+
+    def test_regularization_and_bounds(self):
+        n = 230*50
+        m, t, summary = self.trajectory(n)
+        raw = np.zeros((n, 5))
+        t['alpha'][:] = [1.25, 1., .5]
+        result = integrate(m, t, summary, raw, np.ones(5))
+        totals = dict(zip(result['names'], result['terms'].sum(0)))
+        self.assertAlmostEqual(totals['offset'], -.244, places=3)
+        self.assertAlmostEqual(totals['delta'], -.02*(np.log(1.25)**2 + np.log(.5)**2))
+        t['alpha'][0, 0] = 2.
+        integrate(m, t, summary, raw, np.ones(5))
+        for invalid in (.499, 2.001):
+            t['alpha'][0, 0] = invalid
+            with self.assertRaises(ValueError):
+                integrate(m, t, summary, raw, np.ones(5))
 
     def test_nonfinite_and_missing_decision(self):
         m, t, summary = self.trajectory(51)
@@ -52,6 +97,16 @@ class RewardTest(unittest.TestCase):
 
 @unittest.skipIf(torch is None, 'optional training dependency torch unavailable')
 class PPOTest(unittest.TestCase):
+    def test_reject_r1(self):
+        from .ppo import HYPER, VERSION, PPO
+        self.assertEqual(VERSION, 'a2-v3-156-height-rp-xy-10hz-r2')
+        self.assertEqual(HYPER['std'], .25)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/'r1.pt'
+            torch.save(dict(version='a2-v3-156-height-rp-xy-10hz-r1', hyper=HYPER), path)
+            with self.assertRaisesRegex(ValueError, 'incompatible'):
+                PPO().restore(path)
+
     def test_terminal_gae(self):
         from .ppo import gae
         out = gae(torch.tensor([1., 2.]), torch.tensor([.5, 1.]))
