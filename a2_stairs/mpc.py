@@ -230,7 +230,8 @@ class PreviewMPC(ForceMPC):
                 raise TuningFault('invalid QP structure')
         n = 12*self.horizon
         ptr = self.cost.indptr
-        if (self.q.shape != (2*n,) or self.requested.shape != (ACTION_DIM,)
+        if (self.q.shape != (2*n,) or not self.q.flags.writeable
+                or self.requested.shape != (ACTION_DIM,)
                 or not np.array_equal(self._force_diag, ptr[1:n+1] - 1)
                 or not np.array_equal(self._force_off, ptr[12:n] + np.arange(n-12))
                 or not np.array_equal(self._slots, ptr[self._state])):

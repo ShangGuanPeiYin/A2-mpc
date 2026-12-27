@@ -40,6 +40,10 @@ def integrate(motion, tuning, summary, raw, scales, start_x=-1.):
     stance, loads, force = motion['stance'], motion['loads'], motion['force']
     if any(a.shape != (count, 4) for a in (stance, loads, force)):
         raise ValueError(f'expected contact arrays of shape ({count}, 4)')
+    if stance.dtype != np.bool_:
+        if not np.all((stance == 0) | (stance == 1)):
+            raise ValueError('stance must be a boolean or binary mask')
+        stance = stance.astype(bool)
     if not np.isfinite(loads).all() or not np.isfinite(force).all():
         raise ValueError('nonfinite contact loads or force')
     length = summary['goal_x_m'] - start_x
@@ -63,7 +67,7 @@ def integrate(motion, tuning, summary, raw, scales, start_x=-1.):
     terminal[-1] = 5. if summary['success'] else (
         -2. if summary['reason'] == 'simulation time limit' else -5.)
     terms = np.column_stack((np.add.reduceat(physics, np.arange(0, count, STRIDE), axis=0),
-                             -.002*(norm_log**2).sum(1), -.02*(delta**2).sum(1), terminal))
+                             -.0005*(norm_log**2).sum(1), -.02*(delta**2).sum(1), terminal))
     if not np.isfinite(terms).all():
         raise ValueError('nonfinite reward')
     edges = np.diff(loss.astype(int), prepend=0, append=0)

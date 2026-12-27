@@ -132,8 +132,8 @@ class TuningTests(unittest.TestCase):
         np.testing.assert_array_equal(self.mpc.cost.data, self.mpc._base_cost.data)
         np.testing.assert_array_equal(self.mpc.effective, np.ones(5))
 
-    def test_truncated_qp_buffers_retry_baseline(self):
-        for field in ('matrix', 'q'):
+    def test_invalid_qp_buffers_retry_baseline(self):
+        for field in ('matrix', 'q', 'read_only_q'):
             with self.subTest(field=field):
                 self.mpc = PreviewMPC(self.model, mu=.32, horizon=20)
                 self.tuner.reset()
@@ -145,14 +145,19 @@ class TuningTests(unittest.TestCase):
                 self.data.time += .02
                 if field == 'matrix':
                     self.mpc.matrix.data = self.mpc.matrix.data[:20]
-                else:
+                elif field == 'q':
                     self.mpc.q = self.mpc.q[:6]
+                else:
+                    self.mpc.q.flags.writeable = False
                 self.compute()
                 self.assertTrue(self.tuner.disabled)
+                self.assertIn('tuned MPC: invalid QP structure', self.tuner.reason)
+                self.assertFalse(self.mpc.tuning)
                 self.assertIsNot(self.mpc.solver, old)
                 self.assertEqual(self.mpc.last_time, .02)
                 self.assertEqual(self.mpc.matrix.data.shape, self.mpc._base_matrix.data.shape)
                 self.assertEqual(self.mpc.q.shape, (24*self.mpc.horizon,))
+                self.assertTrue(self.mpc.q.flags.writeable)
                 np.testing.assert_array_equal(self.mpc.q[:12], -.04*previous.ravel())
                 np.testing.assert_array_equal(self.mpc.effective, np.ones(5))
 
@@ -195,6 +200,20 @@ class TuningTests(unittest.TestCase):
                 _, offset = filtered_action(offset, raw)
                 self._check_updated_qp(np.exp(offset))
 
+    def test_extreme_rate_inputs_and_residuals_at_default_tolerances(self):
+        self.mpc.compute(self.data, self.ref)
+        offset = np.zeros(5)
+        raw = np.array([0., 0., 0., 0., 1.])
+        for step in range(30):
+            with self.subTest(step=step):
+                _, offset = filtered_action(offset, raw)
+                # At high rate weights, valid warm and cold solutions can differ.
+                other = self._check_qp_inputs_and_residuals(np.exp(offset))
+                for controller in (self.mpc, other):
+                    settings = controller.solver.settings
+                    self.assertEqual((settings.eps_abs, settings.eps_rel), (.0002, .001))
+        self.assertGreater(self.mpc.effective[4], 399.)
+
     def test_force_updates_match_new_solver_at_all_corners(self):
         # Isolate setup vs update error at 400x regularization using tight test-only tolerances.
         setup = osqp.OSQP.setup
@@ -211,7 +230,7 @@ class TuningTests(unittest.TestCase):
                 with self.subTest(alpha=alpha):
                     self._check_updated_qp(alpha)
 
-    def _check_updated_qp(self, alpha):
+    def _check_qp_inputs_and_residuals(self, alpha):
         solver = self.mpc.solver
         other = PreviewMPC(self.model, mu=.32, horizon=20)
         other.forces[:] = self.mpc.forces
@@ -226,6 +245,7 @@ class TuningTests(unittest.TestCase):
         expected[:n, :n] = np.triu(force*np.eye(n) + 4*rate*(difference.T @ difference))
         q = np.r_[(-.04*other.forces.ravel())*rate, np.zeros(2*n-12)]
         for controller in (self.mpc, other):
+            count = len(controller.residuals)
             controller.set_multipliers(alpha)
             controller.compute(self.data, self.ref)
             np.testing.assert_array_equal(controller.cost.indptr, other._base_cost.indptr)
@@ -233,10 +253,18 @@ class TuningTests(unittest.TestCase):
             np.testing.assert_array_equal(controller.cost.toarray(), expected)
             np.testing.assert_array_equal(controller.q, q)
             np.testing.assert_array_equal(controller.effective, alpha)
+            self.assertEqual(len(controller.residuals), count+1)
             p, d, ep, ed = controller.residuals[-1]
             self.assertLessEqual(p, ep)
             self.assertLessEqual(d, ed)
         self.assertIs(solver, self.mpc.solver)
+        np.testing.assert_array_equal(self.mpc.matrix.indptr, other.matrix.indptr)
+        np.testing.assert_array_equal(self.mpc.matrix.indices, other.matrix.indices)
+        np.testing.assert_array_equal(self.mpc.matrix.data, other.matrix.data)
+        return other
+
+    def _check_updated_qp(self, alpha):
+        other = self._check_qp_inputs_and_residuals(alpha)
         np.testing.assert_allclose(self.mpc.forces, other.forces, atol=.5)
         np.testing.assert_allclose(self.mpc.solution, other.solution, atol=.005)
 

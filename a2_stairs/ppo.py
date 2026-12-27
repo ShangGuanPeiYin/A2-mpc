@@ -10,8 +10,9 @@ from torch.distributions import Normal
 
 from .tuning import ACTION_DIM, FRAME, OBS_DIM
 
-VERSION = 'a2-v3-158-height-rp-xy-force-10hz-r3'
-HYPER = dict(std=.25, gamma=.99, gae_lambda=.95, clip=.2, lr=.0003, epochs=4, minibatch=64)
+VERSION = 'a2-v3-158-height-rp-xy-force-10hz-r3b'
+HYPER = dict(std=[.25, .25, .25, .04, .04], gamma=.99, gae_lambda=.95, clip=.2,
+             lr=.0003, epochs=4, minibatch=64)
 
 
 def normalization(obs):
@@ -83,6 +84,9 @@ class PPO:
     def __init__(self, device='cpu'):
         self.device = device
         self.actor, self.critic = Network(ACTION_DIM), Network(1)
+        # Broadcast the five raw action scales over samples on each actor's device.
+        self.std = torch.as_tensor(HYPER['std'], dtype=torch.float32, device='cpu')
+        self.fit_std = self.std.to(device)
         # Never migrate a module after constructing its optimizer. Device transfers
         # can replace Parameter objects and silently leave stale Adam references.
         self.fit_actor = self.actor if device == 'cpu' else copy.deepcopy(self.actor).to(device)
@@ -98,12 +102,12 @@ class PPO:
 
     @torch.inference_mode()
     def sample(self, obs):
-        return Normal(self.actor(torch.as_tensor(obs, dtype=torch.float32)), HYPER['std']).sample().numpy()
+        return Normal(self.actor(torch.as_tensor(obs, dtype=torch.float32)), self.std).sample().numpy()
 
     @torch.no_grad()
     def rollout(self, obs, actions, rewards):
         x, u, r = (torch.as_tensor(arr, dtype=torch.float32) for arr in (obs, actions, rewards))
-        old = Normal(self.actor(x), HYPER['std']).log_prob(u).sum(-1)
+        old = Normal(self.actor(x), self.std).log_prob(u).sum(-1)
         v = self.critic(x).squeeze(-1)
         adv = gae(r, v)
         return x, u, old, v, adv, v+adv
@@ -121,7 +125,7 @@ class PPO:
         stats = []
         for _ in range(HYPER['epochs']):
             for idx in torch.randperm(len(x)).split(HYPER['minibatch']):
-                lp = Normal(self.fit_actor(x[idx]), HYPER['std']).log_prob(u[idx]).sum(-1)
+                lp = Normal(self.fit_actor(x[idx]), self.fit_std).log_prob(u[idx]).sum(-1)
                 change = lp - old[idx]
                 ratio = change.exp()
                 clipped = ratio.clamp(1-HYPER['clip'], 1+HYPER['clip'])

@@ -57,6 +57,25 @@ class RewardTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'nonfinite contact'):
                     integrate(m, t, summary, np.zeros((51, 5)), np.ones(5))
 
+    def test_binary_stance_mask(self):
+        m, t, summary = self.trajectory(51)
+        m['force'][[0, 50], 0] = 0.
+        m['stance'][0, 0] = False
+        for dtype in (bool, np.int32, np.float64):
+            with self.subTest(dtype=dtype):
+                m['stance'] = m['stance'].astype(dtype)
+                result = integrate(m, t, summary, np.zeros((51, 5)), np.ones(5))
+                terms = dict(zip(result['names'], result['terms'].T))
+                np.testing.assert_array_equal(terms['loss'], [0., -2.])
+                np.testing.assert_allclose(terms['low_force'], [0., -.004])
+
+    def test_reject_nonbinary_stance(self):
+        m, t, summary = self.trajectory(51)
+        for value in (2, -1, .5, np.nan):
+            m['stance'] = np.full((51, 4), value)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'stance'):
+                integrate(m, t, summary, np.zeros((51, 5)), np.ones(5))
+
     def test_reject_broadcastable_contact_shapes(self):
         for field in ('stance', 'loads', 'force'):
             with self.subTest(field=field):
@@ -72,7 +91,7 @@ class RewardTest(unittest.TestCase):
         t['alpha'][2] = [1., 2., .5, 1., 400.]
         result = integrate(m, t, summary, np.zeros((151, 5)), np.ones(5))
         terms = dict(zip(result['names'], result['terms'].T))
-        np.testing.assert_allclose(terms['offset'], -.002*np.array([3.25, 3.25, 3., 0.]))
+        np.testing.assert_allclose(terms['offset'], -.0005*np.array([3.25, 3.25, 3., 0.]))
         np.testing.assert_allclose(terms['delta'], -.02*np.array([3.25, 0., 7.25, 3.]))
 
     def test_reject_invalid_multipliers(self):
@@ -110,17 +129,32 @@ class RewardTest(unittest.TestCase):
 class PPOTest(unittest.TestCase):
     prior = [0., 0., 0., .884311, .768622]
 
-    def test_reject_r1_and_r2(self):
+    def test_reject_previous_versions(self):
         from .ppo import HYPER, VERSION, PPO, load_policy
-        self.assertEqual(VERSION, 'a2-v3-158-height-rp-xy-force-10hz-r3')
-        self.assertEqual(HYPER['std'], .25)
+        self.assertEqual(VERSION, 'a2-v3-158-height-rp-xy-force-10hz-r3b')
+        self.assertEqual(HYPER['std'], [.25, .25, .25, .04, .04])
         with tempfile.TemporaryDirectory() as d:
-            for rev in ('r1', 'r2'):
+            for rev in ('a2-v3-156-height-rp-xy-10hz-r1', 'a2-v3-156-height-rp-xy-10hz-r2',
+                        'a2-v3-158-height-rp-xy-force-10hz-r3'):
                 path = Path(d)/(rev+'.pt')
-                torch.save(dict(version='a2-v3-156-height-rp-xy-10hz-'+rev, hyper=HYPER), path)
+                torch.save(dict(version=rev, hyper=HYPER), path)
                 for load in (PPO().restore, load_policy):
                     with self.subTest(rev=rev, load=load), self.assertRaisesRegex(ValueError, 'incompatible'):
                         load(path)
+
+    def test_per_action_noise(self):
+        from .ppo import HYPER, PPO
+        torch.manual_seed(31)
+        agent = PPO('cuda' if torch.cuda.is_available() else 'cpu')
+        obs = np.zeros((4096, 158))
+        actions = agent.sample(obs)
+        np.testing.assert_allclose(actions.std(axis=0), HYPER['std'], rtol=.05)
+        # One minibatch isolates the ratio before the first optimizer step.
+        batch = agent.rollout(obs[:32], actions[:32], np.arange(32))
+        with patch.dict(HYPER, epochs=1):
+            report = agent.update([batch])
+        self.assertAlmostEqual(report['ratio'], 1., places=5)
+        self.assertEqual(report['clip_fraction'], 0.)
 
     def test_network_shapes_and_neutral_actor(self):
         from .ppo import PPO
@@ -270,7 +304,8 @@ class PPOTest(unittest.TestCase):
             batch = agent.rollout(obs, actions, np.arange(7, dtype=float))
             x, u, old_logp = batch[:3]
             with torch.no_grad():
-                dist = torch.distributions.Normal(agent.fit_actor(x), HYPER['std'])
+                std = torch.as_tensor(HYPER['std'], dtype=torch.float32, device=x.device)
+                dist = torch.distributions.Normal(agent.fit_actor(x), std)
                 ratio = (dist.log_prob(u).sum(-1) - old_logp).exp()
             torch.testing.assert_close(ratio, torch.ones_like(ratio), rtol=0, atol=1.e-6)
             report = agent.update([batch])
