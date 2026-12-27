@@ -3,7 +3,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .metrics import unplanned_loss
-from .mpc import ALPHA_MAX, ALPHA_MIN
+from .mpc import ACTION_DIM, ALPHA_LOWER, ALPHA_UPPER
 
 FIELDS = ('velocity_mps', 'orientation_rad', 'height_m', 'slip_mps', 'power_w')
 # Floors avoid amplifying numerical noise during stationary calibration.
@@ -30,12 +30,12 @@ def integrate(motion, tuning, summary, raw, scales, start_x=-1.):
     """Terminal state belongs to the last executed action, even on a partial step."""
     alpha = tuning['alpha']
     count = len(raw)
-    if not count or len(alpha) != (count + STRIDE - 1)//STRIDE:
+    if not count or alpha.shape != ((count + STRIDE - 1)//STRIDE, ACTION_DIM):
         raise ValueError('incomplete policy trajectory')
     if not np.allclose(motion['time'], (np.arange(count)+1)*DT, atol=1.e-7, rtol=0):
         raise ValueError('unexpected physics clock')
     if (not np.isfinite(raw).all() or not np.isfinite(scales).all()
-            or not np.all(scales > 0) or not np.all((alpha >= ALPHA_MIN) & (alpha <= ALPHA_MAX))):
+            or not np.all(scales > 0) or not np.all((alpha >= ALPHA_LOWER) & (alpha <= ALPHA_UPPER))):
         raise ValueError('invalid trajectory/scales')
     stance, loads, force = motion['stance'], motion['loads'], motion['force']
     if any(a.shape != (count, 4) for a in (stance, loads, force)):
@@ -56,13 +56,14 @@ def integrate(motion, tuning, summary, raw, scales, start_x=-1.):
     weighted = -DT * rates * np.array([1., .5, .5, 2., .1])
     physics = np.column_stack((weighted, -1000.*DT*loss, low_force,
                                2*np.diff(progress, prepend=0.)))
-    log_alpha = np.log(alpha)
-    delta = np.diff(log_alpha, axis=0, prepend=np.zeros((1, 3)))
+    # Each channel pays the same cost at its upper bound (2x state, 400x force).
+    norm_log = np.log(alpha) / np.log(ALPHA_UPPER)
+    delta = np.diff(norm_log, axis=0, prepend=0.)
     terminal = np.zeros(len(alpha))
     terminal[-1] = 5. if summary['success'] else (
         -2. if summary['reason'] == 'simulation time limit' else -5.)
     terms = np.column_stack((np.add.reduceat(physics, np.arange(0, count, STRIDE), axis=0),
-                             -.002*(log_alpha**2).sum(1), -.02*(delta**2).sum(1), terminal))
+                             -.002*(norm_log**2).sum(1), -.02*(delta**2).sum(1), terminal))
     if not np.isfinite(terms).all():
         raise ValueError('nonfinite reward')
     edges = np.diff(loss.astype(int), prepend=0, append=0)

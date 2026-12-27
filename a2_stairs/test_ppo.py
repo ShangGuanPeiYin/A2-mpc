@@ -20,7 +20,7 @@ class RewardTest(unittest.TestCase):
     def trajectory(self, n):
         m = dict(time=.002*(np.arange(n)+1), stance=np.ones((n, 4), bool),
                  loads=np.ones((n, 4)), force=np.full((n, 4), 16.), pose=np.zeros((n, 7)))
-        t = dict(alpha=np.ones(((n+49)//50, 3)))
+        t = dict(alpha=np.ones(((n+49)//50, 5)))
         summary = dict(goal_x_m=1., success=False, reason='simulation time limit')
         return m, t, summary
 
@@ -65,20 +65,28 @@ class RewardTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'contact arrays of shape'):
                     integrate(m, t, summary, np.zeros((51, 5)), np.ones(5))
 
-    def test_regularization_and_bounds(self):
-        n = 230*50
-        m, t, summary = self.trajectory(n)
-        raw = np.zeros((n, 5))
-        t['alpha'][:] = [1.25, 1., .5]
-        result = integrate(m, t, summary, raw, np.ones(5))
-        totals = dict(zip(result['names'], result['terms'].sum(0)))
-        self.assertAlmostEqual(totals['offset'], -.244, places=3)
-        self.assertAlmostEqual(totals['delta'], -.02*(np.log(1.25)**2 + np.log(.5)**2))
-        t['alpha'][0, 0] = 2.
-        integrate(m, t, summary, raw, np.ones(5))
-        for invalid in (.499, 2.001):
-            t['alpha'][0, 0] = invalid
-            with self.assertRaises(ValueError):
+    def test_normalized_regularization(self):
+        m, t, summary = self.trajectory(151)
+        # Normalized logs are [1, -1, 0, 1, .5] twice, [0, 1, -1, 0, 1], then neutral.
+        t['alpha'][:2] = [2., .5, 1., 400., 20.]
+        t['alpha'][2] = [1., 2., .5, 1., 400.]
+        result = integrate(m, t, summary, np.zeros((151, 5)), np.ones(5))
+        terms = dict(zip(result['names'], result['terms'].T))
+        np.testing.assert_allclose(terms['offset'], -.002*np.array([3.25, 3.25, 3., 0.]))
+        np.testing.assert_allclose(terms['delta'], -.02*np.array([3.25, 0., 7.25, 3.]))
+
+    def test_reject_invalid_multipliers(self):
+        m, t, summary = self.trajectory(51)
+        raw = np.zeros((51, 5))
+        for index, value in ((0, .499), (1, 2.001), (2, np.nan), (3, .999), (4, .999),
+                             (3, 400.001), (4, 400.001), (3, np.inf), (4, np.nan)):
+            t['alpha'].fill(1.)
+            t['alpha'][1, index] = value
+            with self.subTest(index=index, value=value), self.assertRaises(ValueError):
+                integrate(m, t, summary, raw, np.ones(5))
+        for shape in ((2, 3), (2, 1), (2, 5, 1), (2,)):
+            t['alpha'] = np.ones(shape)
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
                 integrate(m, t, summary, raw, np.ones(5))
 
     def test_nonfinite_and_missing_decision(self):
@@ -100,15 +108,26 @@ class RewardTest(unittest.TestCase):
 
 @unittest.skipIf(torch is None, 'optional training dependency torch unavailable')
 class PPOTest(unittest.TestCase):
-    def test_reject_r1(self):
-        from .ppo import HYPER, VERSION, PPO
-        self.assertEqual(VERSION, 'a2-v3-156-height-rp-xy-10hz-r2')
+    prior = [0., 0., 0., .884311, .768622]
+
+    def test_reject_r1_and_r2(self):
+        from .ppo import HYPER, VERSION, PPO, load_policy
+        self.assertEqual(VERSION, 'a2-v3-158-height-rp-xy-force-10hz-r3')
         self.assertEqual(HYPER['std'], .25)
         with tempfile.TemporaryDirectory() as d:
-            path = Path(d)/'r1.pt'
-            torch.save(dict(version='a2-v3-156-height-rp-xy-10hz-r1', hyper=HYPER), path)
-            with self.assertRaisesRegex(ValueError, 'incompatible'):
-                PPO().restore(path)
+            for rev in ('r1', 'r2'):
+                path = Path(d)/(rev+'.pt')
+                torch.save(dict(version='a2-v3-156-height-rp-xy-10hz-'+rev, hyper=HYPER), path)
+                for load in (PPO().restore, load_policy):
+                    with self.subTest(rev=rev, load=load), self.assertRaisesRegex(ValueError, 'incompatible'):
+                        load(path)
+
+    def test_network_shapes_and_neutral_actor(self):
+        from .ppo import PPO
+        agent = PPO()
+        x = torch.randn(4, 158)
+        torch.testing.assert_close(agent.actor(x), torch.zeros(4, 5), rtol=0, atol=0)
+        self.assertEqual(agent.critic(x).shape, (4, 1))
 
     def test_terminal_gae(self):
         from .ppo import gae
@@ -117,22 +136,37 @@ class PPOTest(unittest.TestCase):
 
     def test_fit_discrete_and_history(self):
         from .ppo import normalization
-        x = np.zeros((2, 156))
-        x[0, :-52] = 1000.
-        x[:, -52] = [1., 3.]
-        x[:, -1] = 1.
-        x[:, -52+13] = 1.
+        x = np.zeros((2, 158))
+        x[0, :104] = 1000.
+        latest = x[:, 104:156]
+        latest[:, 0] = [1., 3.]
+        latest[:, 45:48] = 1.
+        discrete = np.r_[13:17, 25:29, 48:52]
+        latest[:, discrete] = 1.
+        x[:, -2:] = [[0., .75], [1., .75]]
         mean, std = normalization(x)
-        np.testing.assert_allclose(mean[::52], 2.)
-        np.testing.assert_allclose(mean[13::52], 0.)
-        np.testing.assert_allclose(std[13::52], 1.)
+        self.assertEqual(mean.shape, (158,))
+        self.assertEqual(std.shape, (158,))
+        np.testing.assert_array_equal(mean[-2:], [0., 0.])
+        np.testing.assert_array_equal(std[-2:], [1., 1.])
+        center, scale = mean[:156].reshape(3, 52), std[:156].reshape(3, 52)
+        np.testing.assert_allclose(center[:, 0], 2.)
+        np.testing.assert_allclose(scale[:, 0], 1.)
+        np.testing.assert_allclose(center[:, discrete], 0.)
+        np.testing.assert_allclose(scale[:, discrete], 1.)
+        np.testing.assert_allclose(center[:, 45:48], 1.)
+        np.testing.assert_allclose(scale[:, 45:48], .05)
+        latest[0, -1] = 0.
+        with self.assertRaises(ValueError):
+            normalization(x)
 
     def test_resume_replays_next_update(self):
         from .ppo import PPO, load_policy
         torch.manual_seed(12)
         agent = PPO()
-        obs = np.random.default_rng(13).normal(size=(7, 156))
-        obs[:, -1] = 1.
+        obs = np.random.default_rng(13).normal(size=(7, 158))
+        obs[:, 155] = 1.
+        obs[:, -2:] = 0.
         agent.calibrate(obs)
 
         def update(trainer):
@@ -177,8 +211,8 @@ class PPOTest(unittest.TestCase):
             self.assertFalse(train.stage1_warmstart_applied)
             bias = train.ppo.actor.layers[-1].bias
             with torch.no_grad():
-                bias.copy_(torch.tensor([.1, -.2, .3]))
-                expected = bias + torch.tensor([.67, 0., -1.25])
+                bias.copy_(torch.tensor([.1, -.2, .3, -.04, .05]))
+                expected = bias + torch.tensor(self.prior)
             train.save()
             frozen = digest(train.checkpoint)
             folder = train.out/'check-000000'
@@ -196,7 +230,7 @@ class PPOTest(unittest.TestCase):
             torch.testing.assert_close(bias, expected, rtol=0, atol=0)
             event = json.loads((train.out/'events.jsonl').read_text())
             self.assertEqual(event['event'], 'stage1_warmstart')
-            self.assertEqual(event['bias_delta'], [.67, 0., -1.25])
+            self.assertEqual(event['bias_delta'], self.prior)
 
             resumed = self.make_training(Path(d)/'resumed', device='cpu:0', resume=train.checkpoint)
             self.assertEqual(resumed.stage, 1)
@@ -228,9 +262,10 @@ class PPOTest(unittest.TestCase):
             self.assertIsNot(agent.actor, agent.fit_actor)
             train.advance_stage()
             for actor in (agent.actor, agent.fit_actor):
-                torch.testing.assert_close(actor.layers[-1].bias, torch.tensor([.67, 0., -1.25]),
+                torch.testing.assert_close(actor.layers[-1].bias, torch.tensor(self.prior),
                                            rtol=0, atol=0)
-            obs = np.random.default_rng(13).normal(size=(7, 156))
+            obs = np.random.default_rng(13).normal(size=(7, 158))
+            obs[:, -2:] = 0.
             actions = np.stack([agent.sample(x) for x in obs])
             batch = agent.rollout(obs, actions, np.arange(7, dtype=float))
             x, u, old_logp = batch[:3]

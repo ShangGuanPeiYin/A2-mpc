@@ -8,14 +8,18 @@ import torch
 from torch import nn
 from torch.distributions import Normal
 
-VERSION = 'a2-v3-156-height-rp-xy-10hz-r2'
+from .tuning import ACTION_DIM, FRAME, OBS_DIM
+
+VERSION = 'a2-v3-158-height-rp-xy-force-10hz-r3'
 HYPER = dict(std=.25, gamma=.99, gae_lambda=.95, clip=.2, lr=.0003, epochs=4, minibatch=64)
 
 
 def normalization(obs):
     # The newest frame occurs exactly once per decision. Never fit to copied padding.
-    latest = obs[:, -52:]
-    if not np.all(latest[:, -1] == 1) or not np.isfinite(latest).all():
+    if obs.ndim != 2 or not len(obs) or obs.shape[1] != OBS_DIM:
+        raise ValueError('invalid calibration shape')
+    latest = obs[:, 2*FRAME:3*FRAME]
+    if not np.all(latest[:, -1] == 1) or not np.isfinite(obs).all():
         raise ValueError('invalid calibration frames')
     mean, std = latest.mean(0), latest.std(0)
     discrete = np.r_[13:17, 25:29, 48:52]
@@ -23,17 +27,18 @@ def normalization(obs):
     # Calibrating on neutral control gives constant multipliers and often flat contacts.
     floors = np.r_[np.full(13, .01), np.full(16, .1), np.full(12, .05),
                    np.full(4, 5.), np.full(3, .05), np.ones(4)]
-    return np.tile(mean, 3), np.tile(np.maximum(std, floors), 3)
+    # The two current force multipliers are already log-scaled to [0, 1].
+    return np.r_[np.tile(mean, 3), 0., 0.], np.r_[np.tile(np.maximum(std, floors), 3), 1., 1.]
 
 
 class Network(nn.Module):
     def __init__(self, outputs):
         super().__init__()
-        self.register_buffer('center', torch.zeros(156))
-        self.register_buffer('scale', torch.ones(156))
-        self.layers = nn.Sequential(nn.Linear(156, 64), nn.Tanh(), nn.Linear(64, 64),
+        self.register_buffer('center', torch.zeros(OBS_DIM))
+        self.register_buffer('scale', torch.ones(OBS_DIM))
+        self.layers = nn.Sequential(nn.Linear(OBS_DIM, 64), nn.Tanh(), nn.Linear(64, 64),
                                     nn.Tanh(), nn.Linear(64, outputs))
-        if outputs == 3:
+        if outputs == ACTION_DIM:
             nn.init.zeros_(self.layers[-1].weight)
             nn.init.zeros_(self.layers[-1].bias)
 
@@ -55,7 +60,7 @@ def read_checkpoint(path):
 
 def load_policy(path):
     with torch.random.fork_rng(devices=[]):
-        actor = Network(3)
+        actor = Network(ACTION_DIM)
     actor.load_state_dict(read_checkpoint(path)['actor'])
     actor.eval()
 
@@ -77,7 +82,7 @@ def gae(rewards, values):
 class PPO:
     def __init__(self, device='cpu'):
         self.device = device
-        self.actor, self.critic = Network(3), Network(1)
+        self.actor, self.critic = Network(ACTION_DIM), Network(1)
         # Never migrate a module after constructing its optimizer. Device transfers
         # can replace Parameter objects and silently leave stale Adam references.
         self.fit_actor = self.actor if device == 'cpu' else copy.deepcopy(self.actor).to(device)

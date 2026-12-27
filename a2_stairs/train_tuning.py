@@ -22,10 +22,12 @@ from .eval_tuning import CASES, STAGES, TIMEOUT, digest, mode_options, required,
 from .gait_reference import DEFAULT_REFERENCE
 from .outputs import new_run
 from .metrics import unplanned_loss
+from .mpc import ACTION_DIM
 from .ppo import HYPER, VERSION, PPO
 from .tuning_reward import FIELDS, calibrate, integrate, measurements
 
-STAGE1_BIAS_PRIOR = (0.67, 0.0, -1.25)  # Raw action means: height, roll/pitch, horizontal speed.
+# Raw bias increment targeting approximately 200x force and 100x force rate from zero.
+STAGE1_BIAS_PRIOR = (0.0, 0.0, 0.0, 0.884311, 0.768622)
 
 
 class StopBudget(BaseException):
@@ -148,7 +150,7 @@ class Training:
         case = 'nominal' if calibration else select_case(self.stage, self.rng)
         source = 'calibration' if calibration else f'train-{self.episodes+1:06d}'
         folder = self.out/source
-        policy = (lambda obs: np.zeros(3)) if calibration else self.ppo.sample
+        policy = (lambda obs: np.zeros(ACTION_DIM)) if calibration else self.ppo.sample
         begin = time.monotonic()
         self.pending_cap = self.cap
         self.status('sampling')

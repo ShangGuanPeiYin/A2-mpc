@@ -11,6 +11,11 @@ from .model import CONTROL_MU, MAX_WEIGHT_SHARE, SUPPORT_MIN_N
 
 ALPHA_MIN = 0.5
 ALPHA_MAX = 2.0
+FORCE_ALPHA_MIN = 1.0
+FORCE_ALPHA_MAX = 400.0
+ACTION_DIM = 5
+ALPHA_LOWER = np.array([ALPHA_MIN]*3 + [FORCE_ALPHA_MIN]*2)
+ALPHA_UPPER = np.array([ALPHA_MAX]*3 + [FORCE_ALPHA_MAX]*2)
 
 
 def skew(r):
@@ -158,47 +163,87 @@ class PreviewMPC(ForceMPC):
         self.last_time = None
         self._base_cost = self.cost.copy()
         self._base_matrix = self.matrix.copy()
-        self._state = 12*h + 12*np.arange(h)[:, None] + [2, 3, 4, 6, 7]
-        self._slots = self.cost.indptr[self._state]
+        # Keep the explicit zeros of the upper triangular force block. OSQP
+        # expects every Px update in exactly the same CSC order as setup.
+        n = 12*h
+        ptr = self.cost.indptr
+        if (not np.array_equal(np.diff(ptr), np.r_[np.arange(1, n+1), np.ones(n, int)])
+                or not np.array_equal(self.cost.indices, np.r_[np.tril_indices(n)[1], np.arange(n, 2*n)])):
+            raise TuningFault('unexpected MPC cost CSC layout')
+        self._force_diag = ptr[1:n+1] - 1
+        self._force_off = ptr[12:n] + np.arange(n-12)
+        self._state = n + 12*np.arange(h)[:, None] + [2, 3, 4, 6, 7]
+        self._slots = ptr[self._state]
         self._dirty = self.tuning = False
-        self.requested = np.ones(3)
-        self.effective = np.ones(3)
+        self.requested = np.ones(ACTION_DIM)
+        self.effective = np.ones(ACTION_DIM)
         self.residuals = []
         self.updates = []
+
+    @property
+    def multipliers(self):
+        """Staged weights. Only a verified solve changes effective weights."""
+        return self.requested
+
+    def _cost_data(self, alpha):
+        # For forces in 100 N units the symmetric block is f I + 4 b D.T D.
+        f, b = alpha[3:]
+        values = self._base_cost.data.copy()
+        values[self._force_diag[:-12]] = f + 8*b
+        values[self._force_diag[-12:]] = f + 4*b
+        values[self._force_off] = -4*b
+        values[self._slots] *= alpha[[0, 1, 1, 2, 2]]
+        return values
 
     def set_multipliers(self, alpha):
         """Stage quadratic (not residual) weights for the next actual solve."""
         alpha = np.asarray(alpha, dtype=float)
-        if alpha.shape != (3,) or not np.all((ALPHA_MIN <= alpha) & (alpha <= ALPHA_MAX)):
-            raise ValueError(f'MPC multipliers outside [{ALPHA_MIN}, {ALPHA_MAX}]')
-        values = self._base_cost.data[self._slots] * alpha[[0, 1, 1, 2, 2]]
-        if not np.array_equal(values, self.cost.data[self._slots]):
-            self.cost.data[self._slots] = values
+        if (alpha.shape != (ACTION_DIM,) or not np.isfinite(alpha).all()
+                or not np.all((ALPHA_LOWER <= alpha) & (alpha <= ALPHA_UPPER))):
+            raise ValueError('invalid MPC multipliers')
+        if not np.array_equal(alpha, self.requested):
+            # A new proposal must not mask corruption from the previous solve.
+            if not np.array_equal(self.cost.data, self._cost_data(self.requested)):
+                raise TuningFault('invalid QP objective before update')
+            self.cost.data[:] = self._cost_data(alpha)
             self._dirty = True
         self.requested = alpha.copy()
         self.tuning = True
 
-    def restore(self, now):
+    def restore(self, now=-1.):
         """Invalidate cached outputs. Keep previous finite force for the rate cost."""
         self.cost = self._base_cost.copy()
         self.matrix = self._base_matrix.copy()
-        self.q.fill(0.)
+        self.q = np.zeros(24*self.horizon)
         self.solver = self.solution = self.last_time = None
         self.next_solve = now
         self._dirty = self.tuning = False
-        self.effective = np.ones(3)
-        self.requested = np.ones(3)
+        self.effective = np.ones(ACTION_DIM)
+        self.requested = np.ones(ACTION_DIM)
+
+    def _validate_structure(self):
+        """Check storage before writing through cached CSC indices."""
+        for matrix, base in ((self.cost, self._base_cost), (self.matrix, self._base_matrix)):
+            if (matrix.shape != base.shape or matrix.data.shape != base.data.shape
+                    or not np.array_equal(matrix.indices, base.indices)
+                    or not np.array_equal(matrix.indptr, base.indptr)):
+                raise TuningFault('invalid QP structure')
+        n = 12*self.horizon
+        ptr = self.cost.indptr
+        if (self.q.shape != (2*n,) or self.requested.shape != (ACTION_DIM,)
+                or not np.array_equal(self._force_diag, ptr[1:n+1] - 1)
+                or not np.array_equal(self._force_off, ptr[12:n] + np.arange(n-12))
+                or not np.array_equal(self._slots, ptr[self._state])):
+            raise TuningFault('invalid QP structure or slots')
 
     def _validate_qp(self, lo, hi):
-        for matrix, base in ((self.cost, self._base_cost), (self.matrix, self._base_matrix)):
-            if (matrix.shape != base.shape or matrix.data.size != base.data.size
-                    or not np.array_equal(matrix.indices, base.indices)
-                    or not np.array_equal(matrix.indptr, base.indptr)
-                    or not np.isfinite(matrix.data).all()):
-                raise TuningFault('invalid QP structure or data')
-        if (not np.array_equal(self.cost.indices[self._slots], self._state)
+        # Positive f, b and state diagonals guarantee definiteness only if
+        # the full data (including off-diagonals and stored zeros) match.
+        if (not np.isfinite(self.cost.data).all() or not np.isfinite(self.matrix.data).all()
+                or not np.all((ALPHA_LOWER <= self.requested) & (self.requested <= ALPHA_UPPER))
+                or not np.array_equal(self.cost.data, self._cost_data(self.requested))
                 or not np.all(self.cost.diagonal() > 0)
-                or not np.isfinite(self.q).all() or not (lo <= hi).all()
+                or not np.isfinite(self.q).all() or self.q[12:].any() or not (lo <= hi).all()
                 or np.isposinf(lo).any() or np.isneginf(hi).any()):
             raise TuningFault('invalid QP objective or bounds')
 
@@ -207,7 +252,7 @@ class PreviewMPC(ForceMPC):
         x, y = result.x, result.y
         if result.info.status_val not in (1, 2):
             raise TuningFault('OSQP: ' + result.info.status)
-        if not np.isfinite(x).all() or not np.isfinite(y).all():
+        if x is None or y is None or not np.isfinite(x).all() or not np.isfinite(y).all():
             raise TuningFault('nonfinite OSQP solution')
         ax = self.matrix @ x
         z = np.clip(ax, lo, hi)
@@ -220,7 +265,8 @@ class PreviewMPC(ForceMPC):
         eps_p = settings.eps_abs + settings.eps_rel*max(abs(ax).max(), abs(z).max())
         eps_d = settings.eps_abs + settings.eps_rel*max(abs(px).max(), abs(self.q).max(), abs(aty).max())
         self.residuals.append((primal, dual, scale*eps_p, scale*eps_d))
-        if not (primal <= scale*eps_p and dual <= scale*eps_d):
+        if (not np.isfinite(self.residuals[-1]).all()
+                or not (primal <= scale*eps_p and dual <= scale*eps_d)):
             raise TuningFault(f'OSQP residuals {primal:g}, {dual:g} violate tolerance')
 
     def _solve(self, now, lo, hi):
@@ -257,6 +303,8 @@ class PreviewMPC(ForceMPC):
         if data.time < self.next_solve and np.array_equal(self.last_stance, ref.stance):
             return self.forces
         start = time.perf_counter()
+        if self.tuning:
+            self._validate_structure()
         self.next_solve = data.time+self.period-1.e-9
         self.last_stance = ref.stance.copy()
         h, dt = self.horizon, self.dt
@@ -303,14 +351,16 @@ class PreviewMPC(ForceMPC):
         lower[:, :, 0] = SUPPORT_MIN_N*scale/100.
         upper[:, :, 0] = scale*cap/100.
         lo, hi = np.r_[rhs.ravel(), lower.ravel()], np.r_[rhs.ravel(), upper.ravel()]
-        self.q[:12] = -.02**2*100.*self.forces.ravel()
+        self.q[:12] = (-.04*self.forces.ravel()) * self.requested[4]
         if not (np.isfinite(rhs).all() and np.isfinite(cap).all() and np.isfinite(scale).all()
                 and np.isfinite(self.forces).all() and np.isfinite(B).all() and np.isfinite(self.A).all()
                 and (lo <= hi).all()):
             raise RuntimeError('invalid MPC state or constraints')
         try:
             result = self._solve(data.time, lo, hi)
-        except (osqp.OSQPException, RuntimeError, ValueError, FloatingPointError) as exc:
+        except Exception as exc:
+            # Isolate solver API errors as well as numerical failures. Physical
+            # state and constraint errors are handled before this boundary.
             if self.tuning:
                 raise TuningFault(str(exc)) from exc
             raise RuntimeError(f'B0 solver failure: {exc}') from exc

@@ -6,19 +6,24 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .mpc import ALPHA_MAX, ALPHA_MIN, TuningFault
+from .mpc import ACTION_DIM, ALPHA_LOWER, ALPHA_MAX, ALPHA_UPPER, FORCE_ALPHA_MAX, TuningFault
 from .validation import acceptance
 
 
 FRAME = 52
-OBS_DIM = 3*FRAME
+OBS_DIM = 3*FRAME + 2
 DECIMATION = 50
 LOG_LIMIT = np.log(ALPHA_MAX)
+FORCE_LOG_LIMIT = np.log(FORCE_ALPHA_MAX)
+STEP_LIMIT = np.array([.16, .16, .16, .40, .40])
 
 
 def filtered_action(offset, raw):
-    target = LOG_LIMIT * np.tanh(raw)
-    updated = offset + np.clip(.5*(target-offset), -.16, .16)
+    if any(np.shape(x) != (ACTION_DIM,) or not np.isfinite(x).all() for x in (offset, raw)):
+        raise ValueError('invalid policy action')
+    target = np.r_[LOG_LIMIT * np.tanh(raw[:3]),
+                   FORCE_LOG_LIMIT * np.clip(raw[3:], 0., 1.)]
+    updated = offset + np.clip(.5*(target-offset), -STEP_LIMIT, STEP_LIMIT)
     return target, updated
 
 
@@ -42,7 +47,7 @@ def frame(data, ref, force, mpc):
         Rotation.from_matrix(rotation @ ref.base_rot.T).as_rotvec(),
         ref.stance, ref.scheduled_loading, ref.loading, force >= 1.,
         relative.ravel(), np.zeros(4) if initial else force-mpc.forces[:, 2],
-        mpc.effective, np.eye(3)[status], [1.]])
+        mpc.effective[:3], np.eye(3)[status], [1.]])
 
 
 class Tuner:
@@ -55,7 +60,7 @@ class Tuner:
         self.reset()
 
     def reset(self):
-        self.offset = np.zeros(3)
+        self.offset = np.zeros(ACTION_DIM)
         self.history = None
         self.disabled = False
         self.reason = self.disabled_at = self.summary = None
@@ -65,7 +70,9 @@ class Tuner:
 
     def observe(self, data, ref, force, mpc):
         now = frame(data, ref, force, mpc)
-        if now.shape != (FRAME,) or not np.isfinite(now).all() or not np.isfinite(force).all():
+        if (now.shape != (FRAME,) or not np.isfinite(now).all() or not np.isfinite(force).all()
+                or mpc.effective.shape != (ACTION_DIM,)
+                or not np.all((ALPHA_LOWER <= mpc.effective) & (mpc.effective <= ALPHA_UPPER))):
             raise ValueError('invalid policy observation')
         if self.history is None:
             self.history = np.tile(now, (3, 1))
@@ -73,7 +80,7 @@ class Tuner:
         else:
             self.history[:2] = self.history[1:].copy()
             self.history[2] = now
-        return self.history.ravel().copy()
+        return np.r_[self.history.ravel(), np.log(mpc.effective[3:5]) / FORCE_LOG_LIMIT]
 
     def disable(self, mpc, now, reason='policy switched off'):
         if not self.disabled:
@@ -89,10 +96,8 @@ class Tuner:
         elapsed = time.perf_counter() - start
         if elapsed > self.timeout_s:
             raise TimeoutError(f'policy exceeded {self.timeout_s:g} seconds')
-        if raw.shape != (3,) or not np.isfinite(raw).all():
-            raise ValueError('invalid policy action')
         target, self.offset = filtered_action(self.offset, raw)
-        requested = np.exp(self.offset).clip(ALPHA_MIN, ALPHA_MAX)
+        requested = np.exp(self.offset).clip(ALPHA_LOWER, ALPHA_UPPER)
         mpc.set_multipliers(requested)
         self.pending = dict(time=data.time, obs=obs, raw=raw, target=np.exp(target),
                             requested=requested, alpha=mpc.effective.copy(), inference_s=elapsed,
