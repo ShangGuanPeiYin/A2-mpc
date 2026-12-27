@@ -25,6 +25,8 @@ from .metrics import unplanned_loss
 from .ppo import HYPER, VERSION, PPO
 from .tuning_reward import FIELDS, calibrate, integrate, measurements
 
+STAGE1_BIAS_PRIOR = (0.67, 0.0, -1.25)  # Raw action means: height, roll/pitch, horizontal speed.
+
 
 class StopBudget(BaseException):
     """Not caught by controller or policy exception handlers."""
@@ -85,6 +87,7 @@ class Training:
         self.stage = self.updates = self.episodes = self.steps = self.train_steps = 0
         self.completed = False
         self.stage_updates = 0
+        self.stage1_warmstart_applied = False
         self.scales = None
         self.checkpoint = self.out/'latest.pt'
         self.rng = random.Random(args.seed)
@@ -100,6 +103,7 @@ class Training:
                     charged_steps=self.steps+self.pending_cap,
                     updates=self.updates, episodes=self.episodes, stage=self.stage,
                     stage_updates=self.stage_updates, completed=self.completed,
+                    stage1_warmstart_applied=self.stage1_warmstart_applied,
                     elapsed_s=time.monotonic()-START, checkpoint=str(self.checkpoint)
                     if self.checkpoint.exists() else None)
         write_json(self.out/'status.json', info)
@@ -117,6 +121,7 @@ class Training:
     def save(self):
         meta = dict(contract=self.contract, stage=self.stage, stage_updates=self.stage_updates,
                     completed=self.completed, episodes=self.episodes, updates=self.updates,
+                    stage1_warmstart_applied=self.stage1_warmstart_applied,
                     scales=self.scales.tolist(), rng=self.rng.getstate())
         self.ppo.save(self.checkpoint, meta)
 
@@ -128,6 +133,9 @@ class Training:
         if meta['completed']:
             raise ValueError('curriculum already complete')
         self.stage, self.stage_updates = meta['stage'], meta['stage_updates']
+        self.stage1_warmstart_applied = meta.get('stage1_warmstart_applied', False)
+        if self.ppo.fit_actor is not self.ppo.actor:
+            self.ppo.fit_actor.load_state_dict(self.ppo.actor.state_dict())
         self.episodes, self.updates = meta['episodes'], meta['updates']
         self.rng.setstate(meta['rng'])
         self.scales = np.asarray(meta['scales'])
@@ -179,6 +187,26 @@ class Training:
             folder.rename(last)
         return batch
 
+    def advance_stage(self):
+        """Advance after snapshotting the validated policy, before the next rollout."""
+        warmstart = self.stage == 0 and not self.stage1_warmstart_applied
+        if self.stage == len(STAGES)-1:
+            self.completed = True
+        else:
+            self.stage += 1
+            self.stage_updates = 0
+        if warmstart:
+            with torch.no_grad():
+                bias = self.ppo.actor.layers[-1].bias
+                bias.add_(bias.new_tensor(STAGE1_BIAS_PRIOR))
+                if self.ppo.fit_actor is not self.ppo.actor:
+                    self.ppo.fit_actor.layers[-1].bias.copy_(bias)
+            self.stage1_warmstart_applied = True
+        self.save()
+        if warmstart:
+            log(self.out/'events.jsonl', dict(event='stage1_warmstart', update=self.updates,
+                stage=self.stage, bias_delta=STAGE1_BIAS_PRIOR))
+
     def evaluate(self):
         self.reserve(len(required(self.stage)))
         folder = self.out/f'check-{self.updates:06d}'
@@ -219,12 +247,7 @@ class Training:
                 preserve_event(folder/case, folder/(case+'-event.npz'))
         if self.mode == 'full' and result['passed']:
             snapshot(self.checkpoint, folder/'passed.pt')
-            if self.stage == len(STAGES)-1:
-                self.completed = True
-            else:
-                self.stage += 1
-                self.stage_updates = 0
-            self.save()
+            self.advance_stage()
         for case in result['cases']:
             shutil.rmtree(folder/case)
 

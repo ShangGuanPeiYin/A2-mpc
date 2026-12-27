@@ -1,11 +1,14 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
 from .tuning_reward import calibrate, integrate
-from .eval_tuning import CASES, required
+from .eval_tuning import CASES, digest, required
 
 try:
     import torch
@@ -152,15 +155,101 @@ class PPOTest(unittest.TestCase):
             for actual, reference in zip(copy.params, agent.params):
                 torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
-    def test_reservation_and_event(self):
-        from .train_tuning import Training, preserve_event
-        from types import SimpleNamespace
-        from .train_tuning import StopBudget
+    def make_training(self, out, mode='full', device='cpu', resume=None):
+        from .ppo import PPO
+        from .train_tuning import Training
+        from .tuning_reward import FIELDS
+        out.mkdir()
+        cfg = SimpleNamespace(out=out, mode=mode, seed=0, eval_every=10, stage_updates=10000,
+                              max_steps=900, disk_mb=2048, wall_seconds=100, resume=resume)
+        train = Training(cfg)
+        train.ppo = PPO(device)
+        if resume:
+            train.restore()
+        else:
+            train.scales = np.ones(len(FIELDS))
+        return train
+
+    def test_stage1_warmstart_and_resume(self):
+        from .ppo import read_checkpoint
         with tempfile.TemporaryDirectory() as d:
-            path = Path(d)
-            cfg = SimpleNamespace(out=path, mode='full', seed=0, eval_every=10, stage_updates=10000,
-                                  max_steps=900, disk_mb=2048, wall_seconds=100)
-            train = Training(cfg)
+            train = self.make_training(Path(d)/'run')
+            self.assertFalse(train.stage1_warmstart_applied)
+            bias = train.ppo.actor.layers[-1].bias
+            with torch.no_grad():
+                bias.copy_(torch.tensor([.1, -.2, .3]))
+                expected = bias + torch.tensor([.67, 0., -1.25])
+            train.save()
+            frozen = digest(train.checkpoint)
+            folder = train.out/'check-000000'
+            (folder/'nominal').mkdir(parents=True)
+            row = dict(policy_decisions=7, runtime_error=False, policy_active=True, policy_pass=True)
+            result = dict(cases=dict(nominal=row), passed=True, checkpoint_sha256=frozen)
+            (folder/'validation.json').write_text(json.dumps(result))
+            with patch('subprocess.Popen') as proc, patch.object(train, 'status'):
+                proc.return_value.__enter__.return_value.wait.return_value = 0
+                train.evaluate()
+            self.assertEqual(digest(folder/'passed.pt'), frozen)
+            self.assertEqual(digest(train.out/'last_evaluated.pt'), frozen)
+            self.assertEqual(train.stage, 1)
+            self.assertTrue(train.stage1_warmstart_applied)
+            torch.testing.assert_close(bias, expected, rtol=0, atol=0)
+            event = json.loads((train.out/'events.jsonl').read_text())
+            self.assertEqual(event['event'], 'stage1_warmstart')
+            self.assertEqual(event['bias_delta'], [.67, 0., -1.25])
+
+            resumed = self.make_training(Path(d)/'resumed', device='cpu:0', resume=train.checkpoint)
+            self.assertEqual(resumed.stage, 1)
+            self.assertTrue(resumed.stage1_warmstart_applied)
+            self.assertNotIn('stage1_warmstart_applied', resumed.contract)
+            # Replay the same transition to exercise the persisted guard independently of stage.
+            resumed.stage = 0
+            resumed.advance_stage()
+            for actor in (resumed.ppo.actor, resumed.ppo.fit_actor):
+                torch.testing.assert_close(actor.layers[-1].bias, expected, rtol=0, atol=0)
+            self.assertFalse((resumed.out/'events.jsonl').exists())
+
+            state = read_checkpoint(train.checkpoint)
+            del state['metadata']['stage1_warmstart_applied']
+            legacy = Path(d)/'legacy.pt'
+            torch.save(state, legacy)
+            old = self.make_training(Path(d)/'legacy', resume=legacy)
+            self.assertFalse(old.stage1_warmstart_applied)
+            old.advance_stage()
+            torch.testing.assert_close(old.ppo.actor.layers[-1].bias, expected, rtol=0, atol=0)
+
+    def test_stage1_warmstart_ppo_ratio(self):
+        from .ppo import HYPER
+        torch.manual_seed(12)
+        with tempfile.TemporaryDirectory() as d:
+            # Use a device-local training copy even on CPU.
+            train = self.make_training(Path(d)/'run', mode='smoke', device='cpu:0')
+            agent = train.ppo
+            self.assertIsNot(agent.actor, agent.fit_actor)
+            train.advance_stage()
+            for actor in (agent.actor, agent.fit_actor):
+                torch.testing.assert_close(actor.layers[-1].bias, torch.tensor([.67, 0., -1.25]),
+                                           rtol=0, atol=0)
+            obs = np.random.default_rng(13).normal(size=(7, 156))
+            actions = np.stack([agent.sample(x) for x in obs])
+            batch = agent.rollout(obs, actions, np.arange(7, dtype=float))
+            x, u, old_logp = batch[:3]
+            with torch.no_grad():
+                dist = torch.distributions.Normal(agent.fit_actor(x), HYPER['std'])
+                ratio = (dist.log_prob(u).sum(-1) - old_logp).exp()
+            torch.testing.assert_close(ratio, torch.ones_like(ratio), rtol=0, atol=1.e-6)
+            report = agent.update([batch])
+            self.assertTrue(np.isfinite(list(report.values())).all())
+            self.assertGreater(report['actor_delta'], 0.)
+            self.assertTrue(all(torch.isfinite(p).all() for p in agent.params))
+            for state in agent.optim.state.values():
+                self.assertTrue(all(torch.isfinite(t).all() for t in state.values()))
+
+    def test_reservation_and_event(self):
+        from .train_tuning import StopBudget, preserve_event
+        with tempfile.TemporaryDirectory() as d:
+            train = self.make_training(Path(d)/'run')
+            path = train.out
             train.reserve(2)
             train.steps = 451
             with self.assertRaises(StopBudget):
