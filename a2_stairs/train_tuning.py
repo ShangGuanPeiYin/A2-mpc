@@ -24,10 +24,13 @@ from .outputs import new_run
 from .metrics import unplanned_loss
 from .mpc import ACTION_DIM
 from .ppo import HYPER, VERSION, PPO
+from .tuning import FORCE_LOG_LIMIT, FORCE_RAW_SCALE
 from .tuning_reward import FIELDS, calibrate, integrate, measurements
 
-# Raw bias increment targeting approximately 200x force and 100x force rate from zero.
-STAGE1_BIAS_PRIOR = (0.0, 0.0, 0.0, 0.884311, 0.768622)
+# Invert the force mapping at zero mean, before temporal filtering.
+STAGE1_BIAS_PRIOR = (0.0, 0.0, 0.0,
+                     float(np.log(200.) / FORCE_LOG_LIMIT / FORCE_RAW_SCALE),
+                     float(np.log(100.) / FORCE_LOG_LIMIT / FORCE_RAW_SCALE))
 
 
 class StopBudget(BaseException):

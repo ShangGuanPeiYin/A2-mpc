@@ -127,25 +127,25 @@ class RewardTest(unittest.TestCase):
 
 @unittest.skipIf(torch is None, 'optional training dependency torch unavailable')
 class PPOTest(unittest.TestCase):
-    prior = [0., 0., 0., .884311, .768622]
-
     def test_reject_previous_versions(self):
         from .ppo import HYPER, VERSION, PPO, load_policy
-        self.assertEqual(VERSION, 'a2-v3-158-height-rp-xy-force-10hz-r3b')
-        self.assertEqual(HYPER['std'], [.25, .25, .25, .04, .04])
+        self.assertEqual(VERSION, 'a2-v3-158-height-rp-xy-force-10hz-r4')
         with tempfile.TemporaryDirectory() as d:
             for rev in ('a2-v3-156-height-rp-xy-10hz-r1', 'a2-v3-156-height-rp-xy-10hz-r2',
-                        'a2-v3-158-height-rp-xy-force-10hz-r3'):
+                        'a2-v3-158-height-rp-xy-force-10hz-r3', 'a2-v3-158-height-rp-xy-force-10hz-r3b'):
                 path = Path(d)/(rev+'.pt')
                 torch.save(dict(version=rev, hyper=HYPER), path)
                 for load in (PPO().restore, load_policy):
                     with self.subTest(rev=rev, load=load), self.assertRaisesRegex(ValueError, 'incompatible'):
                         load(path)
 
-    def test_per_action_noise(self):
+    def test_uniform_raw_noise_and_learning_rate(self):
         from .ppo import HYPER, PPO
+        self.assertEqual(HYPER['std'], .25)
+        self.assertEqual(HYPER['lr'], 1.e-4)
         torch.manual_seed(31)
         agent = PPO('cuda' if torch.cuda.is_available() else 'cpu')
+        self.assertEqual(agent.optim.param_groups[0]['lr'], HYPER['lr'])
         obs = np.zeros((4096, 158))
         actions = agent.sample(obs)
         np.testing.assert_allclose(actions.std(axis=0), HYPER['std'], rtol=.05)
@@ -238,15 +238,28 @@ class PPOTest(unittest.TestCase):
             train.scales = np.ones(len(FIELDS))
         return train
 
+    def test_stage1_warmstart_target_and_force_noise(self):
+        from .ppo import HYPER
+        from .train_tuning import STAGE1_BIAS_PRIOR
+        from .tuning import filtered_action
+        raw = np.array(STAGE1_BIAS_PRIOR)
+        target, _ = filtered_action(np.zeros(5), raw)
+        np.testing.assert_allclose(np.exp(target), [1., 1., 1., 200., 100.], rtol=1.e-14)
+        # One raw standard deviation retains r3b's normalized force exploration.
+        raw[3:] += HYPER['std']
+        shifted, _ = filtered_action(np.zeros(5), raw)
+        np.testing.assert_allclose((shifted-target)[3:]/np.log(400.), [.04, .04], rtol=1.e-14)
+
     def test_stage1_warmstart_and_resume(self):
         from .ppo import read_checkpoint
+        from .train_tuning import STAGE1_BIAS_PRIOR
         with tempfile.TemporaryDirectory() as d:
             train = self.make_training(Path(d)/'run')
             self.assertFalse(train.stage1_warmstart_applied)
             bias = train.ppo.actor.layers[-1].bias
             with torch.no_grad():
                 bias.copy_(torch.tensor([.1, -.2, .3, -.04, .05]))
-                expected = bias + torch.tensor(self.prior)
+                expected = bias + torch.tensor(STAGE1_BIAS_PRIOR, dtype=bias.dtype)
             train.save()
             frozen = digest(train.checkpoint)
             folder = train.out/'check-000000'
@@ -264,7 +277,7 @@ class PPOTest(unittest.TestCase):
             torch.testing.assert_close(bias, expected, rtol=0, atol=0)
             event = json.loads((train.out/'events.jsonl').read_text())
             self.assertEqual(event['event'], 'stage1_warmstart')
-            self.assertEqual(event['bias_delta'], self.prior)
+            self.assertEqual(event['bias_delta'], list(STAGE1_BIAS_PRIOR))
 
             resumed = self.make_training(Path(d)/'resumed', device='cpu:0', resume=train.checkpoint)
             self.assertEqual(resumed.stage, 1)
@@ -288,6 +301,7 @@ class PPOTest(unittest.TestCase):
 
     def test_stage1_warmstart_ppo_ratio(self):
         from .ppo import HYPER
+        from .train_tuning import STAGE1_BIAS_PRIOR
         torch.manual_seed(12)
         with tempfile.TemporaryDirectory() as d:
             # Use a device-local training copy even on CPU.
@@ -296,8 +310,8 @@ class PPOTest(unittest.TestCase):
             self.assertIsNot(agent.actor, agent.fit_actor)
             train.advance_stage()
             for actor in (agent.actor, agent.fit_actor):
-                torch.testing.assert_close(actor.layers[-1].bias, torch.tensor(self.prior),
-                                           rtol=0, atol=0)
+                bias = actor.layers[-1].bias
+                torch.testing.assert_close(bias, bias.new_tensor(STAGE1_BIAS_PRIOR), rtol=0, atol=0)
             obs = np.random.default_rng(13).normal(size=(7, 158))
             obs[:, -2:] = 0.
             actions = np.stack([agent.sample(x) for x in obs])

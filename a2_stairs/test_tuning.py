@@ -17,7 +17,7 @@ from .model import build_model, initialize
 from .mpc import PreviewMPC
 from .run import make_parser, simulate
 from .terrain import StairModel
-from .tuning import Tuner, filtered_action
+from .tuning import FORCE_RAW_SCALE, Tuner, filtered_action
 
 
 class TuningTests(unittest.TestCase):
@@ -43,10 +43,11 @@ class TuningTests(unittest.TestCase):
         return self.tuner.compute(self.data, self.ref, self.force, self.mpc)
 
     def test_filter_target(self):
-        raw = np.array([.25, -1.5, 0., .75, .1])
+        self.assertEqual(FORCE_RAW_SCALE, .16)
+        raw = np.array([.25, -1.5, 0., 4., .1])
         offset = np.array([-.1, .2, .3, 0., .5])
         target, updated = filtered_action(offset, raw)
-        expected = np.r_[np.log(2.)*np.tanh(raw[:3]), np.log(400.)*raw[3:]]
+        expected = np.r_[np.log(2.)*np.tanh(raw[:3]), np.log(400.)*(.16*raw[3:])]
         np.testing.assert_array_equal(target, expected)
         limit = np.array([.16, .16, .16, .4, .4])
         np.testing.assert_array_equal(updated, offset + np.clip(.5*(expected-offset), -limit, limit))
@@ -59,6 +60,9 @@ class TuningTests(unittest.TestCase):
         np.testing.assert_allclose(np.exp(offset), [.5, 2., 1., 400., 1.], rtol=1.e-14)
 
     def test_zero_actions_return_to_baseline(self):
+        target, updated = filtered_action(np.zeros(5), np.zeros(5))
+        np.testing.assert_array_equal(np.exp(target), np.ones(5))
+        np.testing.assert_array_equal(np.exp(updated), np.ones(5))
         offset = np.log([.5, 2., 1.2, 200., 400.])
         for _ in range(80):
             _, nxt = filtered_action(offset, np.zeros(5))
@@ -194,7 +198,7 @@ class TuningTests(unittest.TestCase):
     def test_filtered_prior_matches_new_solver_at_default_tolerances(self):
         self.mpc.compute(self.data, self.ref)
         offset = np.zeros(5)
-        raw = np.array([0., 0., 0., .884311, .768622])
+        raw = np.r_[np.zeros(3), np.log([200., 100.])/np.log(400.)/FORCE_RAW_SCALE]
         for step in range(30):
             with self.subTest(step=step):
                 _, offset = filtered_action(offset, raw)
@@ -203,7 +207,7 @@ class TuningTests(unittest.TestCase):
     def test_extreme_rate_inputs_and_residuals_at_default_tolerances(self):
         self.mpc.compute(self.data, self.ref)
         offset = np.zeros(5)
-        raw = np.array([0., 0., 0., 0., 1.])
+        raw = np.array([0., 0., 0., 0., 1./FORCE_RAW_SCALE])
         for step in range(30):
             with self.subTest(step=step):
                 _, offset = filtered_action(offset, raw)

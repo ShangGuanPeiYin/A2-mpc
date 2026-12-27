@@ -15,14 +15,16 @@ OBS_DIM = 3*FRAME + 2
 DECIMATION = 50
 LOG_LIMIT = np.log(ALPHA_MAX)
 FORCE_LOG_LIMIT = np.log(FORCE_ALPHA_MAX)
+FORCE_RAW_SCALE = 0.16
 STEP_LIMIT = np.array([.16, .16, .16, .40, .40])
 
 
 def filtered_action(offset, raw):
+    raw = np.asarray(raw, dtype=float)
     if any(np.shape(x) != (ACTION_DIM,) or not np.isfinite(x).all() for x in (offset, raw)):
         raise ValueError('invalid policy action')
     target = np.r_[LOG_LIMIT * np.tanh(raw[:3]),
-                   FORCE_LOG_LIMIT * np.clip(raw[3:], 0., 1.)]
+                   FORCE_LOG_LIMIT * np.clip(FORCE_RAW_SCALE * raw[3:], 0., 1.)]
     updated = offset + np.clip(.5*(target-offset), -STEP_LIMIT, STEP_LIMIT)
     return target, updated
 
