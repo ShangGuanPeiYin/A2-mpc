@@ -1,5 +1,6 @@
 """Run one dual-scanner descent in MuJoCo."""
 
+import time
 import argparse, json
 from pathlib import Path
 import numpy as np
@@ -19,7 +20,8 @@ from .descent import Down, station, body, rolling
 
 
 def simulate(
-    heights, solid, out, seed=42, verbose=False, dropout=None, record=False, gait=None, forward=False
+    heights, solid, out, seed=42, verbose=False, dropout=None, record=False, gait=None, forward=False,
+    *, rollout=None
 ):
     if gait is None:
         gait = "step-trot" if forward else "crawl"
@@ -34,6 +36,8 @@ def simulate(
     feet = np.column_stack(((-HOME if forward else HOME) + base[:2], np.full(4, sum(heights) + 0.032)))
     initialize(m, d, base, np.diag([-1.0, -1.0, 1.0]) if forward else np.eye(3), feet)
     index = {m.geom(leg + "_foot_collision").id: i for i, leg in enumerate(LEGS)}
+    if rollout is not None:
+        rollout.bind(m, index)
     robot = build_model(0, robot_only=True)
     state = mujoco.MjData(robot)
     dual = Dual(seed, forward)
@@ -138,7 +142,10 @@ def simulate(
             state.time = d.time
             mujoco.mj_forward(robot, state)
             ref = plan.reference(d.time, state.site_xpos[wbc.sites], meas[2])
-            forces = mpc.compute(state, ref)
+            forces = (mpc.compute(state, ref) if rollout is None else
+                      rollout.compute(state, ref, f, mpc))
+            if rollout is not None:
+                begin = time.perf_counter()
             tau = wbc.compute(
                 state,
                 ref.feet,
@@ -152,6 +159,8 @@ def simulate(
                 loading=ref.loading,
                 base_acc=ref.base_acc,
             )
+            if rollout is not None:
+                elapsed = time.perf_counter()-begin
             command = predictor.command(tau)
             history.append(
                 (
@@ -188,6 +197,8 @@ def simulate(
             d.ctrl[:] = motor.step(command)
             mujoco.mj_step(m, d)
             mujoco.mj_forward(m, d)
+            if rollout is not None:
+                rollout.record(d, ref, wbc, command, tau, elapsed)
             if gait == "trot" and plan.index == plan.stop and np.any(plan.outgoing) and not ref.done:
                 if plan.active:
                     raise RuntimeError("unconfirmed landing at stride boundary")
@@ -214,6 +225,8 @@ def simulate(
                     previous, plan = plan, None
     except RuntimeError as e:
         reason = str(e)
+        if rollout is not None:
+            rollout.failed(reason)
     if verbose:
         np.savetxt(out / "trace", log, fmt="%.4f")
     result = dict(

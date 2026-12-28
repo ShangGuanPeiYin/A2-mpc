@@ -1,5 +1,6 @@
 """Single-plant approach, automatic detection, turn, descent, turn and exit."""
 
+import time
 import argparse
 import json
 from pathlib import Path
@@ -20,7 +21,8 @@ from .mpc import ForceMPC, PreviewMPC
 
 
 def simulate(
-    heights, solid, out, *, seed=42, start=1.55, origin=0.0, dropout=None, record=False, verbose=False
+    heights, solid, out, *, seed=42, start=1.55, origin=0.0, dropout=None, record=False, verbose=False,
+    rollout=None
 ):
     out = Path(out)
     out.mkdir(exist_ok=True, parents=True)
@@ -32,6 +34,8 @@ def simulate(
     feet = np.column_stack((base[:2] - HOME, np.full(4, sum(heights) + FOOT_RADIUS)))
     initialize(m, d, base, rotation(np.pi), feet)
     index = {m.geom(leg + "_foot_collision").id: i for i, leg in enumerate(LEGS)}
+    if rollout is not None:
+        rollout.bind(m, index)
     robot = build_model(0, robot_only=True)
     state = mujoco.MjData(robot)
     dual = Dual(seed, both_dense=True)
@@ -70,11 +74,14 @@ def simulate(
             mpc = down if descending else flat
             wbc.mu = mpc.mu
             wbc.joint_speeds = limits if descending else None
-            state.qpos[:], state.qvel[:], _ = predictor.predict(route.geometry, meas)
+            state.qpos[:], state.qvel[:], predicted = predictor.predict(route.geometry, meas)
             state.time = d.time
             mujoco.mj_forward(robot, state)
             r = route.reference(k, meas, state.site_xpos[wbc.sites], flat, down.horizon)
-            forces = mpc.compute(state, r)
+            forces = (mpc.compute(state, r) if rollout is None else
+                      rollout.compute(state, r, predicted, mpc))
+            if rollout is not None:
+                begin = time.perf_counter()
             tau = wbc.compute(
                 state,
                 r.feet,
@@ -88,6 +95,8 @@ def simulate(
                 loading=r.loading,
                 base_acc=r.base_acc,
             )
+            if rollout is not None:
+                elapsed = time.perf_counter()-begin
             command = predictor.command(tau)
             history.append(
                 (
@@ -117,8 +126,12 @@ def simulate(
             d.ctrl[:] = motor.step(command)
             mujoco.mj_step(m, d)
             mujoco.mj_forward(m, d)
+            if rollout is not None:
+                rollout.record(d, r, wbc, command, tau, elapsed)
     except RuntimeError as error:
         reason = str(error)
+        if rollout is not None:
+            rollout.failed(reason)
     s = dict(
         reason=reason,
         scene=scene,

@@ -20,7 +20,32 @@ python -m a2_stairs.auto_run --steps 20 --seed 2026
 
 平地 Python 接口 `flat.simulate(commands)` 按半步接收机身坐标系的 `[vx, vy, wz]`，速度单位为 m/s 和 rad/s。[自动下楼](AUTO_DOWN.md) 包含接近楼梯、转身、倒退下行和恢复平地行走。[V3](V3.md) 与 [V4](V4.md) 使用各自的上楼规划器。
 
-原有五维 RL 调参接口仍面向 V3 场景反馈上楼。比较同一场景下的基础控制器和策略时，两次运行都用 `--controller v3 --terrain scene --target-speed .30`，仅策略组增加 `--policy <检查点路径>`。平地、转向、LiDAR 和倒退下楼沿用源分支控制器，不加载上楼策略。
+原有五维 RL 调参接口仍面向 V3 场景反馈上楼。比较同一场景下的基础控制器和策略时，两次运行都用 `--controller v3 --terrain scene --target-speed .30`，仅策略组增加 `--policy <检查点路径>`。平地、转向、LiDAR 和倒退下楼沿用源分支控制器，不直接加载 r4 上楼策略。
+
+## R5 五类运动共享调参
+
+从工作树根目录运行 `bash scripts/train_r5_pair.sh`。脚本在 `logs/r5_pair/<UTC 时间>_<唯一后缀>/` 下为 A、B 分别建目录。A 使用中性策略，B 从本地 r4 第 40 次更新的 `passed.pt` 迁移。每组只训练一个共享 Actor，五个价值头按任务选择。B 在共享隐藏层上保留 r4 末层投影，仅上楼时启用，训练时共享特征仍会变化。每组使用 3 个 CPU 工作进程、种子 0、最多 20 次更新、2 小时、8 GiB 训练目录预算。请先确认本地有原始 r4 检查点和 PyTorch。
+
+| 任务编码 | 运动入口 | 主要课程 |
+|---|---|---|
+| walk | flat | 前后、四向、八向、随机方向与变向 |
+| turn | flat | 原地双向转动，逐步提高角速度 |
+| arc | flat | 前进转向、后退转向、多方向转向、反向曲线 |
+| up | run | V3 场景反馈，20 级，标称、低摩擦、地图误差与组合 |
+| down | down_run、auto_run | 倒退下行 3、6、10、20 级，最高档混入自动转身和恢复行走 |
+
+策略输入保留原 158 维，追加机身坐标系目标平面速度、目标偏航角速度、偏航角速度误差、任务与 MPC 类型编码、预测时域四足支撑占比，共 173 维。平地与倒退下楼的状态代价倍率为 0.8–1.25，力及力变化倍率为 1–2，上楼保留 r4 映射。原始高斯动作标准差均为 0.25。动作先平滑限幅，再提交给原求解器。零动作从重置状态保持原始代价。自动路线切换 MPC 时清除参数偏移和观测历史，保留 10 Hz 决策时钟。运行 `python -m a2_stairs.r5_sensitivity` 可复测四个新增任务的短程倍率探针。
+
+训练每次按累计目标每任务 220 个策略步补差，每类至少采一个完整回合。长回合可能超过配额。按任务标准化优势，以各任务回报均方根缩放价值误差，五类等权汇总。每 5 次更新进行确定性复测，独立调整各路线难度。初级通过不表示全课程通过。上楼 μ=0.35、标高 ±2 cm 属于单列边界探针，限制训练频次，完整复测仍包含原有 11 个场景。平地不套用楼梯零失载门槛。原始奖励包含参考速度投影、偏航跟踪、姿态、路径偏差、接触失载、冲击、滑移、功耗和终局项。
+
+查看每组 `train/updates.jsonl` 的 `task_steps` 和 `actor_grad_rms`，以及 `train/check-*/validation.json`。状态文件中的 `policy_steps` 含本次进程的评估步数，`steps` 是各任务累计训练步数。每次只保留各任务最后一份完整训练轨迹，冻结复测保留各例轨迹。恢复时保持代码、种子、采样配额、评估间隔一致，使用剩余预算和新目录。以下命令中的 `ck` 指向 R5 的 `train/latest.pt`。
+
+```bash
+python -m a2_stairs.train_r5 --resume "$ck" --steps-per-task 220 --updates 5 --wall-seconds 1800
+python -m a2_stairs.train_r5 --resume "$ck" --audit --updates 1 --wall-seconds 1800
+```
+
+`--audit` 只进行冻结评估，不推进课程。R5 策略用 `a2_stairs.r5_ppo.load_policy` 加载，平地和下楼经 `motion_env.run_motion`，上楼经 `eval_tuning.run_episode(..., task='up')`。旧版 `--policy` 仍加载 r4。R5 暂未覆盖 V4 雷达上楼或正向下楼。
 
 ## 运行
 

@@ -1,8 +1,9 @@
 """Planar walking with body-frame forward, left and yaw-rate commands."""
+import time
 import argparse
 import numpy as np
 import mujoco
-from .model import build_model, initialize, FOOT_RADIUS, LEGS
+from .model import build_model, initialize, FOOT_RADIUS, LEGS, FRICTION
 from .planner import Reference, blend
 from .control import WholeBodyController
 from .mpc import ForceMPC
@@ -82,7 +83,7 @@ class FlatPlan:
                          stance.astype(float),np.zeros(6),contacts.astype(float))
 
 
-def simulate(commands):
+def simulate(commands, *, rollout=None):
     plan = FlatPlan(commands)
     if np.max(abs(plan.xy)) > 1.45:
         raise ValueError("Path exceeds the 4 m square simulation floor")
@@ -97,20 +98,36 @@ def simulate(commands):
     mpc = ForceMPC(model)
     wbc = WholeBodyController(model,'mujoco')
     ids = {model.geom(leg+'_foot_collision').id:i for i,leg in enumerate(LEGS)}
+    # Plant friction is hidden from the nominal torque predictor.
+    geometry = model
+    if rollout is not None:
+        rollout.bind(model, ids)
+        if rollout.friction != FRICTION:
+            geometry = build_model(steps=0)
     log = []
     for k in range(round((len(plan.v)-1)*STEP/dt)):
         obs = feedback.sample(data.qpos,data.qvel,foot_loads(model,data,ids))
-        state.qpos[:],state.qvel[:],_ = preview.predict(model,obs)
+        state.qpos[:],state.qvel[:],predicted = preview.predict(geometry,obs)
         state.time = k*dt
         mujoco.mj_forward(model,state)
         r = plan.reference(state.time,mpc)
-        forces = mpc.compute(state,r)
+        forces = (mpc.compute(state,r) if rollout is None else
+                  rollout.compute(state, r, predicted, mpc))
+        if rollout is not None:
+            begin = time.perf_counter()
         tau = wbc.compute(state,r.feet,r.foot_vel,r.foot_acc,r.base_pos,r.base_rot,
                           r.base_vel,r.stance,forces,loading=r.loading,base_acc=r.base_acc)
-        data.ctrl[:] = motor.step(preview.command(tau))
+        if rollout is not None:
+            elapsed = time.perf_counter()-begin
+        command = preview.command(tau)
+        data.ctrl[:] = motor.step(command)
         mujoco.mj_step(model,data)
         mujoco.mj_forward(model,data)
         log.append(np.r_[data.time,data.qpos,data.qvel[:3],r.base_pos])
+        if rollout is not None:
+            rollout.record(data, r, wbc, command, tau, elapsed)
+            if data.qpos[2] < .32 or rollout.collision:
+                break
         if data.qpos[2]<.32:
             raise RuntimeError(f'fell at {data.time}')
     return np.array(log)

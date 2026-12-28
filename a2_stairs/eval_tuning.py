@@ -37,12 +37,12 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def run_episode(policy, source, mode, case, folder, *, scenario=None):
+def run_episode(policy, source, mode, case, folder, *, scenario=None, task=None):
     config = make_parser().parse_args([
         '--controller', 'v3', '--terrain', 'scene', '--steps', '20' if mode == 'full' else '1',
         '--target-speed', '.30', '--timeout', str(TIMEOUT[mode]-1.e-8),
         '--out', str(folder), *(CASES[case] if scenario is None else scenario)])
-    tuner = Tuner(policy, source=source)
+    tuner = Tuner(policy, source=source, task=task)
     folder.mkdir()
     with (folder/'run.log').open('w') as log, contextlib.redirect_stdout(log):
         simulate(config, tuner)

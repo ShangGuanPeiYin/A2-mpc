@@ -1,4 +1,4 @@
-"""Optional V3 policy adapter. The model and sampling RNG belong to the caller."""
+"""Optional MPC policy adapter. The model and sampling RNG belong to the caller."""
 import json
 import time
 
@@ -6,12 +6,14 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .mpc import ACTION_DIM, ALPHA_LOWER, ALPHA_MAX, ALPHA_UPPER, FORCE_ALPHA_MAX, TuningFault
+from .mpc import ACTION_DIM, ALPHA_LOWER, ALPHA_MAX, ALPHA_UPPER, FORCE_ALPHA_MAX, TuningFault, PreviewMPC
 from .validation import acceptance
 
 
 FRAME = 52
 OBS_DIM = 3*FRAME + 2
+TASKS = ('walk', 'turn', 'arc', 'up', 'down')
+R5_OBS_DIM = OBS_DIM + 15
 DECIMATION = 50
 LOG_LIMIT = np.log(ALPHA_MAX)
 FORCE_LOG_LIMIT = np.log(FORCE_ALPHA_MAX)
@@ -19,12 +21,24 @@ FORCE_RAW_SCALE = 0.16
 STEP_LIMIT = np.array([.16, .16, .16, .40, .40])
 
 
-def filtered_action(offset, raw):
+# r5 bounds outside ascent. Match the local log-gain slopes at raw=0+.
+MOTION_STATE_LIMIT = np.log(1.25)
+MOTION_FORCE_LIMIT = np.log(2.)
+MOTION_FORCE_SCALE = MOTION_STATE_LIMIT / MOTION_FORCE_LIMIT
+
+
+def filtered_action(offset, raw, task=None):
     raw = np.asarray(raw, dtype=float)
     if any(np.shape(x) != (ACTION_DIM,) or not np.isfinite(x).all() for x in (offset, raw)):
         raise ValueError('invalid policy action')
-    target = np.r_[LOG_LIMIT * np.tanh(raw[:3]),
-                   FORCE_LOG_LIMIT * np.clip(FORCE_RAW_SCALE * raw[3:], 0., 1.)]
+    if task is None or task == 'up':
+        state_limit, force_limit, scale = LOG_LIMIT, FORCE_LOG_LIMIT, FORCE_RAW_SCALE
+    elif task in TASKS:
+        state_limit, force_limit, scale = MOTION_STATE_LIMIT, MOTION_FORCE_LIMIT, MOTION_FORCE_SCALE
+    else:
+        raise ValueError('invalid policy task')
+    target = np.r_[state_limit * np.tanh(raw[:3]),
+                   force_limit * np.clip(scale * raw[3:], 0., 1.)]
     updated = offset + np.clip(.5*(target-offset), -STEP_LIMIT, STEP_LIMIT)
     return target, updated
 
@@ -47,7 +61,7 @@ def frame(data, ref, force, mpc):
         rotation.T @ (velocity-ref.base_vel[:3]), -rotation[2], data.qvel[3:6],
         [data.qpos[2]-ref.base_pos[2]],
         Rotation.from_matrix(rotation @ ref.base_rot.T).as_rotvec(),
-        ref.stance, ref.scheduled_loading, ref.loading, force >= 1.,
+        ref.stance, getattr(ref, 'scheduled_loading', ref.loading), ref.loading, force >= 1.,
         relative.ravel(), np.zeros(4) if initial else force-mpc.forces[:, 2],
         mpc.effective[:3], np.eye(3)[status], [1.]])
 
@@ -55,7 +69,10 @@ def frame(data, ref, force, mpc):
 class Tuner:
     """Generate proposals on the policy clock; commit them only after a valid solve."""
 
-    def __init__(self, policy, source='callable', timeout_s=.1):
+    def __init__(self, policy, source='callable', timeout_s=.1, *, task=None):
+        if task is not None and task not in TASKS:
+            raise ValueError('invalid policy task')
+        self.task = task
         if not np.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError('invalid policy timeout')
         self.policy, self.source, self.timeout_s = policy, str(source), timeout_s
@@ -69,6 +86,19 @@ class Tuner:
         self.decisions = []
         self.steps = []
         self.pending = None
+        self.controller = None
+
+    def switch(self, task, mpc, now):
+        """Keep one 10 Hz clock, but never transfer a held action across MPCs."""
+        if task not in TASKS or self.task is None:
+            raise ValueError('controller switching requires an r5 task')
+        if self.controller is mpc and self.task == task:
+            return
+        if mpc.tuning:
+            mpc.restore(now)
+        self.task, self.controller = task, mpc
+        self.history = self.pending = None
+        self.offset.fill(0.)
 
     def observe(self, data, ref, force, mpc):
         now = frame(data, ref, force, mpc)
@@ -82,7 +112,21 @@ class Tuner:
         else:
             self.history[:2] = self.history[1:].copy()
             self.history[2] = now
-        return np.r_[self.history.ravel(), np.log(mpc.effective[3:5]) / FORCE_LOG_LIMIT]
+        obs = np.r_[self.history.ravel(), np.log(mpc.effective[3:5]) / FORCE_LOG_LIMIT]
+        if self.task is None:
+            return obs
+        # Desired linear velocity in body coordinates, yaw rates in world frame.
+        rotation = data.xmat[mpc.root].reshape(3, 3)
+        velocity = rotation.T @ ref.base_vel[:3]
+        wz = ref.base_vel[5] if len(ref.base_vel) == 6 else 0.
+        yaw_error = rotation[2] @ data.qvel[3:6] - wz
+        task = np.eye(len(TASKS))[TASKS.index(self.task)]
+        controller = np.eye(2)[int(isinstance(mpc, PreviewMPC))]
+        duty = np.mean(ref.preview_stance, axis=0)
+        obs = np.r_[obs, velocity[:2], wz, yaw_error, task, controller, duty]
+        if obs.shape != (R5_OBS_DIM,) or not np.isfinite(obs).all():
+            raise ValueError('invalid r5 observation')
+        return obs
 
     def disable(self, mpc, now, reason='policy switched off'):
         if not self.disabled:
@@ -98,7 +142,7 @@ class Tuner:
         elapsed = time.perf_counter() - start
         if elapsed > self.timeout_s:
             raise TimeoutError(f'policy exceeded {self.timeout_s:g} seconds')
-        target, self.offset = filtered_action(self.offset, raw)
+        target, self.offset = filtered_action(self.offset, raw, self.task)
         requested = np.exp(self.offset).clip(ALPHA_LOWER, ALPHA_UPPER)
         mpc.set_multipliers(requested)
         self.pending = dict(time=data.time, obs=obs, raw=raw, target=np.exp(target),
@@ -107,6 +151,8 @@ class Tuner:
         self.decisions.append(self.pending)
 
     def compute(self, data, ref, force, mpc):
+        if self.task is not None and mpc is not self.controller:
+            self.switch(self.task, mpc, data.time)
         if not np.isfinite(data.qpos).all() or not np.isfinite(data.qvel).all():
             raise RuntimeError('nonfinite physical state')
         if not self.disabled and len(self.steps) % DECIMATION == 0:

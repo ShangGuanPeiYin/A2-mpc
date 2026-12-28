@@ -47,10 +47,62 @@ class ForceMPC:
         # Penalise f[0] - f_previous and f[k] - f[k-1].
         difference = np.eye(12*self.horizon) - np.eye(12*self.horizon, k=-12)
         self.rate_penalty = .02**2 * (difference.T @ difference)
+        self.failures = 0
+        self.times = []
+        self.jac = np.empty((3, model.nv))
+        self.sites = [model.site(f'{leg}_foot').id for leg in ('FL','FR','RL','RR')]
+        self.requested = np.ones(ACTION_DIM)
+        self.effective = np.ones(ACTION_DIM)
+        self.residuals = []
+        self.updates = []
+        self.tuning = False
+
+    @property
+    def multipliers(self):
+        """Staged weights. Only a verified solve changes effective weights."""
+        return self.requested
+
+    def set_multipliers(self, alpha):
+        alpha = np.asarray(alpha, dtype=float)
+        if (alpha.shape != (ACTION_DIM,) or not np.isfinite(alpha).all()
+                or not np.all((ALPHA_LOWER <= alpha) & (alpha <= ALPHA_UPPER))):
+            raise ValueError('invalid MPC multipliers')
+        self.requested = alpha.copy()
+        self.tuning = True
+
+    def restore(self, now=-1.):
+        # A rejected ForceMPC solve never commits its vector or force.
+        self.tuning = False
+        self.requested = np.ones(ACTION_DIM)
+        self.effective = np.ones(ACTION_DIM)
+        self.next_solve = now
+
+    def _verify_result(self, result, lo, hi, matrix, cost, q, solver):
+        """Recompute unscaled residuals with current P, A, not the OSQP cache."""
+        x, y = result.x, result.y
+        if result.info.status_val not in (1, 2):
+            raise TuningFault('OSQP: ' + result.info.status)
+        if x is None or y is None or not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise TuningFault('nonfinite OSQP solution')
+        ax = matrix @ x
+        z = np.clip(ax, lo, hi)
+        px = cost @ x + cost.T @ x - cost.diagonal()*x
+        aty = matrix.T @ y
+        settings = solver.settings
+        scale = 10 if result.info.status_val == 2 else 1
+        primal = abs(ax-z).max()
+        dual = abs(px + q + aty).max()
+        eps_p = settings.eps_abs + settings.eps_rel*max(abs(ax).max(), abs(z).max())
+        eps_d = settings.eps_abs + settings.eps_rel*max(abs(px).max(), abs(q).max(), abs(aty).max())
+        self.residuals.append((primal, dual, scale*eps_p, scale*eps_d))
+        if (not np.isfinite(self.residuals[-1]).all()
+                or not (primal <= scale*eps_p and dual <= scale*eps_d)):
+            raise TuningFault(f'OSQP residuals {primal:g}, {dual:g} violate tolerance')
 
     def compute(self, data, ref):
         if data.time < self.next_solve and np.array_equal(self.last_stance, ref.stance):
             return self.forces
+        start = time.perf_counter()
         self.last_stance = ref.stance.copy()
         self.next_solve = data.time + self.period - 1e-9
         H, dt = self.horizon, self.dt
@@ -74,6 +126,13 @@ class ForceMPC:
         blocks, residual = [], []
         contacts = np.array(ref.preview_stance, dtype=bool, copy=True)
         contacts[0] = ref.stance
+        weights = self.weights
+        f_gain = rate_gain = 1.
+        if self.tuning:
+            # The condensed objective squares the residual weights.
+            weights = self.weights.astype(float)
+            weights[[2, 3, 4, 6, 7]] *= np.sqrt(self.requested[[0, 1, 1, 2, 2]])
+            f_gain, rate_gain = self.requested[3:]
         for k in range(H):
             # Every future touchdown gets its own moment arm about the predicted COM.
             predicted_com = com + k*dt*ref.base_vel[:3]
@@ -86,11 +145,12 @@ class ForceMPC:
             sensitivities = A @ sensitivities
             sensitivities[:, 12*k:12*(k+1)] = np.vstack((.5*dt**2*G, dt*G))
             state = A @ state + drift
-            blocks.append(self.weights[:, None] * sensitivities)
-            residual.extend(self.weights * state)
+            blocks.append(weights[:, None] * sensitivities)
+            residual.extend(weights * state)
         design = np.vstack(blocks)
         regularization = .015
-        P = sparse.csc_matrix(np.triu(design.T @ design + self.rate_penalty + regularization**2*np.eye(12*H)))
+        P = sparse.csc_matrix(np.triu(design.T @ design + rate_gain*self.rate_penalty
+                                         + f_gain*regularization**2*np.eye(12*H)))
         lower = np.tile([0, -np.inf, -np.inf, -np.inf, -np.inf], 4*H)
         upper = np.zeros((H, 4, 5))
         scale = contacts.astype(float)
@@ -100,16 +160,25 @@ class ForceMPC:
         lower[::5] = SUPPORT_MIN_N * scale.ravel()
         linear = design.T @ residual
         if self.solution is None:
-            linear[2:12:3] -= .02**2 * self.mass * 9.81 / 4.
+            linear[2:12:3] -= rate_gain*.02**2 * self.mass * 9.81 / 4.
         else:
-            linear[:12] -= .02**2 * self.forces.ravel()
-        solver = osqp.OSQP()
-        solver.setup(P=P, q=linear, A=self.constraints, l=lower,
-                     u=upper.ravel(), verbose=False, eps_abs=.003, eps_rel=.001,
-                     max_iter=2000)
-        if self.solution is not None:
-            solver.warm_start(x=self.solution)
-        result = solver.solve(raise_error=False)
+            linear[:12] -= rate_gain*.02**2 * self.forces.ravel()
+        try:
+            solver = osqp.OSQP()
+            solver.setup(P=P, q=linear, A=self.constraints, l=lower,
+                         u=upper.ravel(), verbose=False, eps_abs=.003, eps_rel=.001,
+                         max_iter=2000)
+            if self.solution is not None:
+                solver.warm_start(x=self.solution)
+            result = solver.solve(raise_error=False)
+            if self.tuning:
+                self._verify_result(result, lower, upper.ravel(), self.constraints, P, linear, solver)
+                self.effective = self.requested.copy()
+        except Exception as exc:
+            if self.tuning:
+                raise TuningFault(str(exc)) from exc
+            raise
+        self.times.append(time.perf_counter()-start)
         self.status = result.info.status
         if result.info.status_val not in (1, 2):
             raise RuntimeError('force MPC: ' + self.status)
@@ -139,11 +208,7 @@ class PreviewMPC(ForceMPC):
         super().__init__(model, mu=mu)
         h = horizon
         self.solver = None
-        self.failures = 0
-        self.times = []
-        self.jac = np.empty((3, model.nv))
         self.preview_data = None
-        self.sites = [model.site(f'{leg}_foot').id for leg in ('FL','FR','RL','RR')]
         # Per-node dynamics x_next = A x + B f + affine reference defect.
         A = np.eye(12)
         A[:6, 6:] = self.dt*np.eye(6)
@@ -178,16 +243,7 @@ class PreviewMPC(ForceMPC):
         self._force_off = ptr[12:n] + np.arange(n-12)
         self._state = n + 12*np.arange(h)[:, None] + [2, 3, 4, 6, 7]
         self._slots = ptr[self._state]
-        self._dirty = self.tuning = False
-        self.requested = np.ones(ACTION_DIM)
-        self.effective = np.ones(ACTION_DIM)
-        self.residuals = []
-        self.updates = []
-
-    @property
-    def multipliers(self):
-        """Staged weights. Only a verified solve changes effective weights."""
-        return self.requested
+        self._dirty = False
 
     def _cost_data(self, alpha):
         # For forces in 100 N units the symmetric block is f I + 4 b D.T D.
@@ -252,28 +308,6 @@ class PreviewMPC(ForceMPC):
                 or np.isposinf(lo).any() or np.isneginf(hi).any()):
             raise TuningFault('invalid QP objective or bounds')
 
-    def _verify_result(self, result, lo, hi):
-        """Recompute unscaled residuals with current P, A, not the OSQP cache."""
-        x, y = result.x, result.y
-        if result.info.status_val not in (1, 2):
-            raise TuningFault('OSQP: ' + result.info.status)
-        if x is None or y is None or not np.isfinite(x).all() or not np.isfinite(y).all():
-            raise TuningFault('nonfinite OSQP solution')
-        ax = self.matrix @ x
-        z = np.clip(ax, lo, hi)
-        px = self.cost @ x + self.cost.T @ x - self.cost.diagonal()*x
-        aty = self.matrix.T @ y
-        settings = self.solver.settings
-        scale = 10 if result.info.status_val == 2 else 1
-        primal = abs(ax-z).max()
-        dual = abs(px + self.q + aty).max()
-        eps_p = settings.eps_abs + settings.eps_rel*max(abs(ax).max(), abs(z).max())
-        eps_d = settings.eps_abs + settings.eps_rel*max(abs(px).max(), abs(self.q).max(), abs(aty).max())
-        self.residuals.append((primal, dual, scale*eps_p, scale*eps_d))
-        if (not np.isfinite(self.residuals[-1]).all()
-                or not (primal <= scale*eps_p and dual <= scale*eps_d)):
-            raise TuningFault(f'OSQP residuals {primal:g}, {dual:g} violate tolerance')
-
     def _solve(self, now, lo, hi):
         if self.tuning:
             start = time.perf_counter()
@@ -300,7 +334,7 @@ class PreviewMPC(ForceMPC):
             self.solver.warm_start(x=guess.ravel())
         result = self.solver.solve(raise_error=False)
         if self.tuning:
-            self._verify_result(result, lo, hi)
+            self._verify_result(result, lo, hi, self.matrix, self.cost, self.q, self.solver)
             self.effective = self.requested.copy()
         return result
 
