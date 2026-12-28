@@ -1,8 +1,26 @@
-# A2 镂空楼梯仿真
+# A2 平地、上楼与倒退下楼仿真
 
-A2 从底部平地起步，登上 20 级独立薄踏板，在 4 m 高的顶部平台停稳。每级升高与进深均为 20 cm，板宽 80 cm、厚 1 cm，平台长 2 m。仿真直接提供踏面、机身状态和足端接触反馈。默认控制器是 V2。V3 预先规划连续步态，运行时用接触反馈、MPC 和全身控制器执行。
+运动规划和控制器来自 `mpc-wbc` 的 `f8bcbf7`。平地使用 ForceMPC，上楼和倒退下楼使用 PreviewMPC，共用 QP-WBC。单次上楼默认 V3 LiDAR，批跑保留 V2 默认值。需要直接读取场景时显式指定 `--terrain scene`。
 
-[查看 V3 运行说明与仿真验收](V3.md)。在已有环境中可用 `python -m a2_stairs.run --controller v3 --target-speed .30 --steps 20` 运行快速方案。
+## 运动入口
+
+在工作树根目录激活环境后运行。下楼任务只要求倒退下行。同步源代码中保留了下楼入口共用的前向实验依赖。
+
+```bash
+source .venv-a2/bin/activate
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+python -m a2_stairs.flat front front-left left back-left back back-right right front-right --half-steps 7
+python -m a2_stairs.flat turn --yaw-rate 0.436332 --half-steps 12
+python -m a2_stairs.flat front --speed 0.2 --yaw-rate -0.4
+python -m a2_stairs.run --controller v3 --steps 20 --target-speed .30
+python -m a2_stairs.run --controller v4 --steps 20
+python -m a2_stairs.down_run --steps 20 --seed 2026
+python -m a2_stairs.auto_run --steps 20 --seed 2026
+```
+
+平地 Python 接口 `flat.simulate(commands)` 按半步接收机身坐标系的 `[vx, vy, wz]`，速度单位为 m/s 和 rad/s。[自动下楼](AUTO_DOWN.md) 包含接近楼梯、转身、倒退下行和恢复平地行走。[V3](V3.md) 与 [V4](V4.md) 使用各自的上楼规划器。
+
+原有五维 RL 调参接口仍面向 V3 场景反馈上楼。比较同一场景下的基础控制器和策略时，两次运行都用 `--controller v3 --terrain scene --target-speed .30`，仅策略组增加 `--policy <检查点路径>`。平地、转向、LiDAR 和倒退下楼沿用源分支控制器，不加载上楼策略。
 
 ## 运行
 

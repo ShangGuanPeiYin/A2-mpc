@@ -11,6 +11,7 @@ from .model import (
     LEGS,
     MAX_WEIGHT_SHARE,
     SUPPORT_MIN_N,
+    PREVIEW_MIN_N,
 )
 
 try:
@@ -28,7 +29,11 @@ class WholeBodyController:
     Inputs use world coordinates, R_WB and foot sphere centers.
     """
 
-    def __init__(self, model, dynamics="auto", *, mu=CONTROL_MU):
+    def __init__(
+        self, model, dynamics="auto", *, mu=CONTROL_MU, joint_speeds=None, preview_min_n=PREVIEW_MIN_N
+    ):
+        self.preview_min_n = np.asarray(preview_min_n, dtype=float)
+        self.joint_speeds = joint_speeds
         self.mu = mu
         self.model = model
         self.pin_model = None
@@ -122,7 +127,9 @@ class WholeBodyController:
         costs[3:6] = 0.38
         if dynamic:
             costs[:3] = [.48, .48, 1.]
-            costs[3:6] = .22
+            if self.joint_speeds is not None:
+                costs[:2] = .118
+            costs[3:6] = .22 if self.joint_speeds is None else .123
         for i, (site, body) in enumerate(zip(self.sites, self.bodies)):
             pos = data.site_xpos[site]
             jac = self.jac[i]
@@ -143,6 +150,9 @@ class WholeBodyController:
                 - self.jacdot @ data.qvel
             )
             costs[sl] = 1.0 if stance[i] else 3.0
+            if self.joint_speeds is not None and stance[i]:
+                desired[sl.stop-1] -= 100.*(jac[2]@data.qvel)
+                costs[sl.stop-1] = 2.0
         bias = self._inverse_dynamics(data, np.zeros(18), rot)
         mujoco.mj_fullM(model, self.mass, data.qM)
         dynamics = np.column_stack((self.mass, -self.contact_jac[legs].reshape(-1, 18).T))
@@ -190,10 +200,30 @@ class WholeBodyController:
         # Level transfers need a little more preload to avoid bouncing the
         # lightly loaded foot while its diagonal partner is already airborne.
         floor = 22. if dynamic and np.ptp(foot_refs[:, 2]) < .10 else SUPPORT_MIN_N
+        if self.joint_speeds is not None:
+            floor = self.preview_min_n[legs]
         b[30::6] = floor * weight
         b[31::6] = -MAX_WEIGHT_SHARE * self.normal_max * weight
+        if self.joint_speeds is not None:
+            # Only materialize rows close enough to become active. Check
+            # the solution against *all* rows before accepting it.
+            dt = model.opt.timestep
+            q, v = data.qpos[7:], data.qvel[6:]
+            margin = .015
+            up = model.jnt_range[1:, 1]-margin-q
+            down = q-model.jnt_range[1:, 0]-margin
+            # A braking envelope in addition to one-step speed and position.
+            def bound(dist, rate):
+                cap = np.minimum(self.joint_speeds, np.sqrt(2*650.*np.maximum(dist, 0.)))
+                return np.minimum((cap-rate)/dt, 2*(dist-dt*rate)/dt**2)
+            hi = bound(up, v)
+            lo = -bound(down, -v)
         try:
             x = quadprog.solve_qp(H, g, A.T, b, meq=6)[0]
+            if self.joint_speeds is not None and (np.any(x[6:18]>hi) or np.any(x[6:18]<lo)):
+                rows = np.eye(n)[6:18]
+                matrix = np.vstack((A, rows, -rows))
+                x = quadprog.solve_qp(H, g, matrix.T, np.r_[b, lo, -hi], meq=6)[0]
         except ValueError as exc:
             raise RuntimeError(f"WBC infeasible: {exc}") from exc
         self.last_forces.fill(0.0)

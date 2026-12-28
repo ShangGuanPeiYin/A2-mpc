@@ -19,5 +19,5 @@ def new_run(experiment):
 def simulation_files(out):
     """Only files produced by the standalone simulator, excluding a caller's run.log."""
     names = ('settings.json', 'summary.json', 'steps.csv', 'contacts.csv', 'replay.npz',
-             'motion.npz', 'tuning.npz', 'corrections.json')
+             'motion.npz', 'tuning.npz', 'corrections.json', 'lidar_maps.json', 'lidar_scans.npz')
     return [out / name for name in names if (out / name).exists() or (out / name).is_symlink()]

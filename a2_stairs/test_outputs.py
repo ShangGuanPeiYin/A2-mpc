@@ -35,6 +35,26 @@ class OutputTests(unittest.TestCase):
                     run.main()
                 self.assertEqual(simulate.call_count, 3)
 
+    def test_lidar_outputs_are_not_overwritten(self):
+        with TemporaryDirectory() as root, patch.object(run, 'simulate') as simulate, \
+                contextlib.redirect_stderr(io.StringIO()):
+            for name in ('lidar_maps.json', 'lidar_scans.npz'):
+                path = Path(root)/name
+                path.touch()
+                with patch('sys.argv', ['run', '--out', root]), self.assertRaises(SystemExit):
+                    run.main()
+                self.assertTrue(path.exists())
+                path.unlink()
+            simulate.assert_not_called()
+
+    def test_policy_rejects_other_observation_sources(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for options in (['--terrain', 'lidar'], ['--controller', 'v4'], ['--controller', 'v2']):
+                with patch('sys.argv', ['run', '--policy', 'unused.pt', *options]), \
+                        self.assertRaises(SystemExit) as err:
+                    run.main()
+                self.assertEqual(err.exception.code, 2)
+
     def test_batch_resume(self):
         with TemporaryDirectory() as root, patch.object(outputs, 'LOGS', Path(root)), \
                 patch.object(batch, 'evaluate') as evaluate, \
