@@ -1,7 +1,8 @@
 """Synchronous five-motion PPO. Each worker reads the same frozen CPU actor."""
 import argparse
 from collections import Counter
-from dataclasses import asdict, dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
 import json
 import multiprocessing
 import os
@@ -34,23 +35,39 @@ B20_LATEST = 'abf0c6a14bb936f2929d5205da67d600b1c1d1137caf9cc06ce308160b330c4f'
 B20_FROZEN = '39e2fe83ca1c52f1db97006980ac46564da4abd1f979c23358ea07488dccd4d4'
 B40_LATEST = 'c976cd766186d3566189832f069a7a3834cf8dd98dc48db88565af1b680d6dc1'
 B40_FROZEN = '67cf6421b0bc100d54d141f5126384400a6162a51c95cbf94a65ed9ec3b40fe5'
+B45_LATEST = '0bab187a8e5ac66ffd8f2f9826d7a5104f1dff994f620d954af6341648acdcb0'
+B45_FROZEN = '1d4b7a9702748b216d92224ec056581467f8fb1ff5d18b9f488d64e9e042f05a'
 SHARES = dict(walk=15, turn=10, arc=15, up=40, down=20)
+MAX_OSQP_RETRIES = 3
 
 
-def migrate(agent, path, seed, *, lidar=False):
-    update, latest_sha, frozen_sha = (40, B40_LATEST, B40_FROZEN) if lidar else (20, B20_LATEST, B20_FROZEN)
+def migrate(agent, path, seed, *, update):
+    latest_sha, frozen_sha = {20: (B20_LATEST, B20_FROZEN), 40: (B40_LATEST, B40_FROZEN),
+                              45: (B45_LATEST, B45_FROZEN)}[update]
     frozen = path.parent/f'check-{update:06d}'/'policy.pt'
     if digest(path) != latest_sha or digest(frozen) != frozen_sha:
         raise ValueError(f'expected archived R5-B u{update} latest.pt and frozen policy.pt')
     meta = agent.restore(path)
     if (meta['updates'] != update or meta['init'] != 'R5-B' or meta['pending']
-            or (lidar and meta['contract'].get('curriculum') != 2)
+            or (update == 40 and meta['contract'].get('curriculum') != 2)
+            or (update == 45 and (meta['contract'].get('curriculum') != 3
+                                  or meta['contract'].get('ascent_controller') != 'v4'
+                                  or not meta['contract'].get('contact_height_align')
+                                  or not meta['courses'].get('contact_height_align')))
             or meta['contract']['seed'] != seed):
         raise ValueError('incompatible R5-B source or seed')
     expected = read_checkpoint(frozen)['actor']
     if any(not torch.equal(v, expected[k]) for k, v in agent.actor.state_dict().items()):
         raise ValueError(f'R5-B actor differs from evaluated u{update} policy')
     return meta
+
+
+def mastered(courses):
+    """Only the full set of five skills and eight disturbances can qualify."""
+    levels = {**courses.levels, **courses.perturbations}
+    return (not courses.weak and set(courses.mastered) == set(levels)
+            == set(TASKS) | set(LidarCurriculum().perturbations)
+            and all(level == 3 for level in levels.values()))
 
 
 @dataclass(frozen=True)
@@ -62,6 +79,7 @@ class Job:
     sha: str
     seed: int | None
     loss_mode: str | None = None
+    retry_osqp: bool = False
 
 
 def lidar_assessment(row):
@@ -104,7 +122,11 @@ def simulate_job(job):
     except SystemExit as exc:
         raise RuntimeError(f'{job.task}: invalid simulator options') from exc
     invalid = row['runtime_error'] or not row['policy_active'] or 'nonfinite' in row['reason']
-    if lidar and job.seed is None and invalid:
+    retryable = (job.retry_osqp and job.seed is not None and row['runtime_error']
+                 and not row['policy_active'] and row.get('mpc_fallbacks', 0) > 0
+                 and row['reason'] == 'V4 control guard: missing MPC timestamp'
+                 and row.get('policy_disable_reason') == 'tuned MPC: OSQP: maximum iterations reached')
+    if lidar and (job.seed is None or retryable) and invalid:
         # A failed frozen trial must count against its gate even if no policy
         # action was executed. Never fabricate PPO targets for a truncated trace.
         info = dict(task=job.task, options=job.options, seed=None, sha256=job.sha,
@@ -114,6 +136,8 @@ def simulate_job(job):
                     fallbacks=row.get('mpc_fallbacks', 0), legacy_pass=row['legacy_pass'],
                     assessment=dict(row['v4_assessment'], critical=True),
                     reward=None, terms=None, gains=None)
+        if retryable:
+            info.update(seed=job.seed, simulator_reason=row['reason'])
         write_json(job.out/'episode.json', info)
         return info, None
     if invalid:
@@ -192,6 +216,9 @@ class Training:
         self.loss_mode = None
         self.origin = None
         self.lidar = False
+        self.target_updates = self.storage = None
+        self.completed = False
+        self.osqp_retries = 0
 
     def status(self, reason):
         data = dict(reason=reason, updates=self.updates, policy_steps=self.used,
@@ -201,6 +228,9 @@ class Training:
             data.update(continuation_steps=self.stage_steps(), loss_mode=self.loss_mode)
             if self.lidar:
                 data['ascent_controller'] = 'v4'
+        if self.target_updates is not None:
+            data.update(target_updates=self.target_updates, completed=self.completed,
+                        osqp_retries=self.osqp_retries)
         write_json(self.out/'status.json', data)
         print(json.dumps(data), flush=True)
 
@@ -208,9 +238,11 @@ class Training:
         return {t: self.courses.steps[t]-self.origin[t] for t in TASKS}
 
     def save(self):
-        self.agent.save(self.latest, dict(contract=self.contract, courses=asdict(self.courses),
-                        updates=self.updates, pending=self.pending,
-                        init=self.init, origin=self.origin))
+        meta = dict(contract=self.contract, courses=asdict(self.courses), updates=self.updates,
+                    pending=self.pending, init=self.init, origin=self.origin)
+        if self.target_updates is not None:
+            meta['completed'] = self.completed
+        self.agent.save(self.latest, meta)
 
     def initialize(self):
         args = self.args
@@ -221,13 +253,27 @@ class Training:
         self.agent = PPO(init_r4=args.init_r4)
         self.init = 'R5-B' if args.init_r4 else 'R5-A'
         v4_source = vars(args).get('migrate_v4')
-        migration = v4_source or vars(args).get('migrate_r5b')
+        long_source = vars(args).get('migrate_v4_long')
+        migration = long_source or v4_source or vars(args).get('migrate_r5b')
         if args.resume or migration:
-            meta = (migrate(self.agent, migration, args.seed, lidar=bool(v4_source)) if migration
+            start = 45 if long_source else 40 if v4_source else 20
+            meta = (migrate(self.agent, migration, args.seed, update=start) if migration
                     else self.agent.restore(args.resume))
             previous = meta['contract']
-            self.lidar = bool(v4_source) or previous.get('curriculum') == 3
-            if self.lidar:
+            self.lidar = bool(v4_source) or previous.get('curriculum') in (3, 4)
+            if long_source or previous.get('curriculum') == 4:
+                from .r5_long_storage import Storage
+                self.storage = Storage(self.out)
+                self.target_updates = 45 + args.updates if long_source else previous['target_updates']
+                self.completed = False if long_source else meta['completed']
+                self.loss_mode = previous['loss_mode']
+                self.courses = LidarCurriculum(**meta['courses'])
+                self.origin = self.courses.steps.copy() if long_source else meta['origin']
+                self.contract.update(curriculum=4, loss_mode=self.loss_mode, shares=SHARES,
+                                     migration_sha256=B45_LATEST, frozen_sha256=B45_FROZEN,
+                                     ascent_controller='v4', contact_height_align=True,
+                                     target_updates=self.target_updates)
+            elif self.lidar:
                 self.loss_mode = previous['loss_mode']
                 self.contract.update(curriculum=3, loss_mode=self.loss_mode, shares=SHARES,
                                      migration_sha256=B40_LATEST, frozen_sha256=B40_FROZEN,
@@ -265,12 +311,14 @@ class Training:
         # The nominal 20-step ascent is ~228 decisions on V3 and ~264 on V4. Estimate initial
         # episode counts from each task's horizon, then top up actual deficits.
         if self.loss_mode:
+            start = 45 if self.target_updates is not None else 40 if self.lidar else 20
             needed = continuation_quota(self.courses.steps, self.origin, self.args.steps_per_task,
-                                        self.updates, start=40 if self.lidar else 20)
+                                        self.updates, start=start)
         else:
             needed = allocation(self.courses.steps, self.args.steps_per_task, self.updates)
         obtained = Counter()
         episodes = []
+        self.osqp_retries = 0
         sha = digest(self.latest)
         if self.lidar:
             snapshot(self.latest, self.out/f'collection-{self.updates+1:06d}.pt')
@@ -291,17 +339,22 @@ class Training:
                     path = self.out/f'{task}-{self.courses.counts[task]:06d}'
                     noise = random.Random(f'noise:{self.args.seed}:{task}:{self.courses.counts[task]}')
                     jobs.append(Job(task, opts, path, self.latest, sha, noise.getrandbits(63),
-                                    self.loss_mode))
+                                    self.loss_mode, retry_osqp=self.storage is not None))
             self.reserve(len(jobs))
             for job, (info, arrays) in zip(jobs, pool.map(simulate_job, jobs, chunksize=1)):
+                while arrays is None:
+                    job = self.retry_osqp(job, info)
+                    info, arrays = pool.map(simulate_job, [job], chunksize=1)[0]
                 batch = self.agent.rollout(*arrays)
                 episodes.append(batch)
                 obtained[job.task] += info['steps']
                 self.used += info['steps']
                 log(self.out/'episodes.jsonl', dict(update=self.updates+1, **info))
-                # Keep each task's last training trajectory and all frozen evaluations.
                 if self.lidar and not info['passed']:
-                    shutil.copytree(job.out, self.out/'failures'/job.out.name)
+                    if self.storage:
+                        self.storage.keep_failure(job.out, job.task)
+                    else:
+                        shutil.copytree(job.out, self.out/'failures'/job.out.name)
                 last = self.out/('last-'+job.task)
                 if last.exists():
                     shutil.rmtree(last)
@@ -311,10 +364,61 @@ class Training:
             self.courses.steps[task] += obtained[task]
         return episodes
 
+    def retry_osqp(self, job, info):
+        """Resample exploration noise only. Do not train on truncated guard traces."""
+        if not job.retry_osqp or job.seed is None or job.task != 'up':
+            raise RuntimeError('missing training rollout')
+        seed = (random.Random(f'retry:{job.seed}').getrandbits(63)
+                if self.osqp_retries < MAX_OSQP_RETRIES else None)
+        log(self.out/'discarded.jsonl', dict(update=self.updates+1, **info,
+                                            retries_used=self.osqp_retries, retry_seed=seed))
+        self.storage.keep_failure(job.out, job.task)
+        if seed is None:
+            raise RuntimeError('V4 OSQP retry limit reached')
+        self.osqp_retries += 1
+        last = self.out/'last-discarded-up'
+        if last.exists():
+            shutil.rmtree(last)
+        job.out.rename(last)
+        self.reserve(1)
+        return replace(job, seed=seed)
+
     def reserve(self, n):
+        if self.storage:
+            return self.storage.reserve(n, self.args.disk_mb)
         used = sum(p.stat().st_size for p in self.out.rglob('*') if p.is_file())
         if min(shutil.disk_usage(self.out).free, self.args.disk_mb*1024**2-used) < n*80*1024**2:
             raise StopBudget('disk_mb')
+
+    def _evaluate_plan(self, pool, folder, frozen, sha, courses, *, audit=False, reuse=()):
+        cases = courses.suite() if self.loss_mode and not audit else suite(courses, audit)
+        # The other rotation shares the anchors and four uphill disturbance groups.
+        # Reuse only cases measured here with this exact frozen policy.
+        seen = [(r['task'], r['options']) for r in reuse]
+        jobs = [Job(t, opts, folder/f'{i:02d}-{t}', frozen, sha, None, self.loss_mode)
+                for i, (t, opts) in enumerate(cases) if (t, opts) not in seen]
+        self.reserve(len(jobs))
+        self.status('confirming' if reuse else 'auditing' if audit else 'evaluating')
+        rows = [result[0] for result in pool.map(simulate_job, jobs, chunksize=1)]
+        self.used += sum(row['steps'] for row in rows)
+        if reuse:
+            fresh = iter(rows)
+            rows = [reuse[seen.index(c)] if c in seen else next(fresh) for c in cases]
+        passed = {t: all(r['passed'] and r['fallbacks'] == 0 for r in rows if r['task']==t)
+                  for t in TASKS}
+        before = courses.levels.copy()
+        decision = None
+        if not audit:
+            decision = courses.observe(rows if self.loss_mode else passed)
+        report = dict(update=self.updates, audit=audit, sha256=sha, before=before,
+                      after=courses.levels, passed=passed, decision=decision, cases=rows)
+        if reuse:
+            report.update(confirmed=mastered(courses), reused_indices=[
+                i for i, c in enumerate(cases) if c in seen])
+        write_json(folder/'validation.json', report)
+        if not reuse:
+            log(self.out/'evaluations.jsonl', report)
+        return rows
 
     def evaluate(self, pool, audit=False):
         folder = self.out/f'check-{self.updates:06d}'
@@ -322,26 +426,31 @@ class Training:
         frozen = folder/'policy.pt'
         snapshot(self.latest, frozen)
         sha = digest(frozen)
-        cases = self.courses.suite() if self.loss_mode and not audit else suite(self.courses, audit)
-        jobs = [Job(t, opts, folder/f'{i:02d}-{t}', frozen, sha, None, self.loss_mode)
-                for i, (t, opts) in enumerate(cases)]
-        self.reserve(len(jobs))
-        self.status('evaluating')
-        rows = [result[0] for result in pool.map(simulate_job, jobs, chunksize=1)]
-        self.used += sum(row['steps'] for row in rows)
-        passed = {t: all(r['passed'] and r['fallbacks'] == 0 for r in rows if r['task']==t)
-                  for t in TASKS}
-        before = self.courses.levels.copy()
-        decision = None
-        if not audit:
-            decision = self.courses.observe(rows if self.loss_mode else passed)
-        report = dict(update=self.updates, audit=audit, sha256=sha, before=before,
-                      after=self.courses.levels, passed=passed, decision=decision, cases=rows)
-        write_json(folder/'validation.json', report)
-        log(self.out/'evaluations.jsonl', report)
-        if not audit:
-            self.pending = False
-            self.save()
+        rows = self._evaluate_plan(pool, folder, frozen, sha, self.courses, audit=audit)
+        if audit:
+            return
+        if self.target_updates is not None:
+            # Re-test off-rotation capabilities without advancing any streak twice.
+            confirmed = False
+            if mastered(self.courses):
+                other = deepcopy(self.courses)
+                (folder/'confirmation').mkdir()
+                self._evaluate_plan(pool, folder/'confirmation', frozen, sha, other, reuse=rows)
+                confirmed = mastered(other)
+            if confirmed or self.updates == self.target_updates:
+                # Fixed 25-case boundary probe. It never changes a gate decision.
+                audit_courses = LidarCurriculum(levels=dict.fromkeys(TASKS, 3),
+                                                contact_height_align=True)
+                (folder/'audit').mkdir()
+                self._evaluate_plan(pool, folder/'audit', frozen, sha, audit_courses, audit=True)
+            if confirmed:
+                snapshot(frozen, self.out/'passed.pt')
+                self.completed = True
+        # A restart during confirmation or audit must repeat the pending gate.
+        self.pending = False
+        self.save()
+        if self.storage:
+            self.storage.after_evaluation(self.updates)
 
     def run(self):
         self.initialize()
@@ -352,10 +461,12 @@ class Training:
         with multiprocessing.get_context('spawn').Pool(self.args.workers) as pool:
             if self.args.audit:
                 self.evaluate(pool, audit=True)
-                return
+                return 'audited'
             if self.pending:
                 self.evaluate(pool)
             for _ in range(self.args.updates):
+                if self.completed or self.updates == self.target_updates:
+                    break
                 self.status('sampling')
                 episodes = self.collect(pool)
                 stats = self.agent.update(episodes)
@@ -366,13 +477,18 @@ class Training:
                     stats.update(target_percent=SHARES, loss_weight='equal',
                                  cumulative_percent={t: 100*n/sum(cumulative.values())
                                                      for t,n in cumulative.items()})
+                if self.storage:
+                    stats['osqp_retries'] = self.osqp_retries
                 self.updates += 1
-                self.pending = self.updates % self.args.eval_every == 0
+                self.pending = self.updates % self.args.eval_every == 0 or self.updates == self.target_updates
                 self.save()
                 log(self.out/'updates.jsonl', dict(update=self.updates, **stats))
                 self.status('updated')
                 if self.pending:
                     self.evaluate(pool)
+        if self.completed:
+            return 'success'
+        return 'max_updates' if self.updates == self.target_updates else 'updates'
 
 
 def main():
@@ -382,6 +498,8 @@ def main():
     source.add_argument('--resume', type=Path)
     source.add_argument('--migrate-r5b', type=Path, help='start v2 from archived R5-B u20 latest.pt')
     source.add_argument('--migrate-v4', type=Path, help='switch ascent to LiDAR from archived R5-B u40 latest.pt')
+    source.add_argument('--migrate-v4-long', type=Path,
+                        help='continue aligned V4 u45 for at most --updates, stop on confirmed mastery')
     p.add_argument('--contact-height-align', action='store_true',
                    help='enable V4 alignment at migration. Resume inherits the saved mode')
     p.add_argument('--loss-mode', choices=('linear', 'graded'), help='migration only, default linear')
@@ -409,7 +527,7 @@ def main():
         args.out = new_run('r5')
     trainer = Training(args)
     directory = Path(__file__).resolve().parent
-    parent = args.resume or args.init_r4 or args.migrate_r5b or args.migrate_v4
+    parent = args.resume or args.init_r4 or args.migrate_r5b or args.migrate_v4 or args.migrate_v4_long
     write_json(args.out/'config.json', dict(contract=trainer.contract, command=sys.argv,
                revision=subprocess.check_output(['git','rev-parse','HEAD'], cwd=directory,text=True).strip(),
                source={f.name:digest(f) for f in directory.glob('*.py')},
@@ -418,7 +536,7 @@ def main():
     signal.signal(signal.SIGALRM, wall_limit)
     signal.alarm(args.wall_seconds)
     try:
-        trainer.run()
+        reason = trainer.run()
     except StopBudget as exc:
         trainer.status(str(exc))
         return 2
@@ -427,7 +545,7 @@ def main():
         raise
     finally:
         signal.alarm(0)
-    trainer.status('audited' if args.audit else 'updates')
+    trainer.status(reason)
     return 0
 
 

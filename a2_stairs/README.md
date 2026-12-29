@@ -153,6 +153,17 @@ bash scripts/train_r5_v4.sh
 )
 ```
 
+### 从第 45 次更新继续五类运动联合训练
+
+在工作树根目录执行 `bash scripts/train_r5_v4_long.sh`。脚本校验并使用 `logs/r5_v4/20261229T034145Z_3GKPC3/train/` 的 `latest.pt` 与 `check-000045/policy.pt`，保留接触高度修正、模型、优化器、随机数和全部课程状态。脚本对 `logs/r5_v4_long/` 加排他锁，每次运行单独创建 `<UTC 时间>_<唯一后缀>/` 并打印绝对路径。
+
+使用种子 0、6 个 CPU 工作进程，每次更新以 2500 个策略步为目标，沿用五类任务的步数占比和等权损失。最多追加 3000 次更新，累计上限为 3045 次。时间预算为 60 天，训练目录预算为 96 GiB，磁盘预留 20 GiB。
+
+- **提前停止。** 每 5 次更新冻结策略。五类技能和八项扰动全部掌握最高等级且没有薄弱项时，用同一策略补测本轮未覆盖的路线。复核通过后结束更新。成功或达到更新上限时，另做 25 个边界场景的独立审计，结果仅用于诊断，不改变课程判定。
+- **异常补样。** 仅当雷达上楼训练中调参后的 MPC 因 OSQP 达到迭代上限而回退，且保护逻辑因缺失 MPC 时间戳拒绝该计划时，才在同一场景更换探索噪声补样。每次更新合计最多补样 3 次，评估不补样。被丢弃的轨迹不参与 PPO 更新，统计全部尝试须合并 `train/episodes.jsonl` 和 `train/discarded.jsonl`（如有）。
+- **查看结果。** 检查 `train.exit` 和 `train/status.json`。其中 `reason=success` 表示课程通过，`reason=max_updates` 表示用完更新预算。课程报告、补测和独立审计分别位于 `train/check-*/`、其 `confirmation/` 和 `audit/` 内的 `validation.json`。保留各轮检查点、指标、最近一次完整评估及有限的训练失败样本，较早评估会移除大型轨迹数组。
+- **中断恢复。** 在原运行的 `source/` 下核对 `sha256sum --quiet -c ../manifest.sha256`。沿用 `train.command` 的环境、种子、配额和评估间隔，将迁移参数替换为 `--resume <原运行目录>/train/latest.pt`，指定新的输出目录和剩余预算。恢复会沿用原累计上限。`train/passed.pt` 保存通过复核的冻结策略，其课程状态仍待评估，续训使用 `latest.pt`。
+
 ## 运行
 
 在仓库根目录使用 Python 3.11。A2 无界面入口使用 MuJoCo、Pinocchio、OSQP 和 quadprog，可独立于 MORS 的 ROS 2 工作区运行。视频编码需要系统的 ffmpeg 和可用的 MuJoCo 渲染后端。
