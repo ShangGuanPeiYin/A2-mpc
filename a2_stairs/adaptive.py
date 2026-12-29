@@ -1,6 +1,6 @@
 """V4 rolling, constrained foothold and trunk planning on sensed treads."""
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import xml.etree.ElementTree as ET
 
 import mujoco
@@ -9,7 +9,7 @@ import quadprog
 from scipy.interpolate import BSpline, make_interp_spline
 from scipy.spatial.transform import Rotation
 
-from .dynamic import DynamicPlanner, Transfer, _KNOTS, _RISE, _FLAT
+from .dynamic import DynamicPlanner, DynamicReference, Transfer, _KNOTS, _RISE, _FLAT
 from .model import ASSETS, FOOT_RADIUS
 
 
@@ -34,6 +34,14 @@ def angles(poses, rotations, feet):
     calf = -2.*np.arccos(np.minimum(1., np.hypot(x, v)/.55))
     roll = (np.arctan2(z, y)-np.arctan2(-v, _SIDE)+np.pi)%(2*np.pi)-np.pi
     return np.stack((roll, np.arctan2(-x, v)-.5*calf, calf), axis=2).reshape(len(x), 12)
+
+
+class AdaptiveReference(DynamicReference):
+    @cached_property
+    def preview_joints(self):
+        # Only a new MPC solve consumes the joint preview. These three
+        # arrays are per-reference copies, also when sent to a worker.
+        return angles(self.preview_pose[:-1], self.preview_rot[:-1], self.preview_feet)
 
 
 def heel_clearance(poses, feet):
@@ -406,5 +414,4 @@ class AdaptivePlanner(DynamicPlanner):
         if self.fallback_pending:
             self.request_hold('persistent support loss')
         ref = super().update(time,feet,base_pos,support_ids,support_force)
-        ref.preview_joints = angles(ref.preview_pose[:-1],ref.preview_rot[:-1],ref.preview_feet)
-        return ref
+        return AdaptiveReference(**vars(ref))

@@ -1,7 +1,7 @@
 """Independent R5-B skill and disturbance gates, separate from the legacy audit.
 
-Only V3 ascent consumes perception biases. Descent randomises physical stairs,
-not the perceived map. The mu=.35 and 2 cm height probes stay in the audit.
+The V3 path perturbs the scene map. V4 perturbs only LiDAR estimates.
+Descent randomises physical stairs. The mu=.35 and 2 cm height probes stay in the audit.
 """
 from dataclasses import dataclass, field
 import math
@@ -83,6 +83,9 @@ class Curriculum:
     rounds: int = 0
     credits: dict = field(default_factory=dict)
 
+    def ascent_options(self, options):
+        return options
+
     @classmethod
     def from_legacy(cls, courses):
         # The validated B20 checkpoint climbed 20 stairs at nominal. Its old
@@ -108,7 +111,7 @@ class Curriculum:
         level = self._level(task, axis)
         if task == 'up':
             yaw = 0. if rng.random() < .5 else round(rng.uniform(-1., 1.), 4)
-            return _up(axis, level, yaw, rng.choice([-1, 1]), rng.choice([-1, 1]))
+            return self.ascent_options(_up(axis, level, yaw, rng.choice([-1, 1]), rng.choice([-1, 1])))
         return _non_up(task, level if axis == 'skill' else 3,
                        FRICTION[level] if axis == 'friction' else .6, rng.randrange(10), rng)
 
@@ -142,6 +145,8 @@ class Curriculum:
         # One physical simulation per distinct case, including common anchors.
         jobs = []
         def add(task, opts):
+            if task == 'up':
+                opts = self.ascent_options(opts)
             if (task, opts) not in jobs:
                 jobs.append((task, opts))
             return jobs.index((task, opts))
@@ -211,7 +216,7 @@ class Curriculum:
                 self.weak.append(key)
             signs = {}
             if axis in ('height', 'map', 'combined'):
-                for flag in ('--height-bias', '--map-dx'):
+                for flag in ('--height-bias', '--map-dx', '--lidar-height-bias', '--lidar-map-dx'):
                     argv = [rows[i]['options']['argv'] for i in indices]
                     if flag in argv[0]:
                         positive = [float(a[a.index(flag)+1]) > 0 for a in argv]
@@ -222,3 +227,37 @@ class Curriculum:
                                indices=indices, hits_per_sign_out_of_five=signs)
         self.rounds += 1
         return report
+
+
+@dataclass
+class LidarCurriculum(Curriculum):
+    """Same gates and quotas. The ascent route must earn its own promotions."""
+    contact_height_align: bool = False
+
+    @classmethod
+    def transfer(cls, courses, *, contact_height_align=False):
+        from copy import deepcopy
+        state = cls(**deepcopy(courses), contact_height_align=contact_height_align)
+        state.levels['up'] = 3
+        state.perturbations.update({k: v for k, v in _initial().items() if k.startswith('up:')})
+        state.credits.pop('up', None)
+        state.streak = {k: v for k, v in state.streak.items() if not k.startswith('up:')}
+        state.mastered = [k for k in state.mastered if k.split(':')[0] != 'up']
+        state.weak = [k for k in state.weak if not k.startswith('up:')]
+        return state
+
+    def ascent_options(self, options):
+        args = options['argv'].copy()
+        steps = 20
+        if '--steps' in args:
+            index = args.index('--steps')
+            steps = int(args[index+1])
+            del args[index:index+2]
+        # Keep signs, seed-independent yaw grid, flight length and physical friction.
+        # The V3 touchdown filter uses scene feedback and is deliberately excluded.
+        names = {'--height-bias': '--lidar-height-bias', '--map-dx': '--lidar-map-dx'}
+        argv = [names.get(s, s) for s in args if s != '--refine-height']
+        argv.extend(['--control-mu', '.25', '--control-guard', '--sparse-cost'])
+        if self.contact_height_align:
+            argv.append('--contact-height-align')
+        return dict(options, argv=argv, steps=steps, controller='v4')

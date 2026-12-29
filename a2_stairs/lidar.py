@@ -293,8 +293,21 @@ class StairMapper:
         return self.map
 
 
+def biased_map(estimate, height_bias, map_dx, bias_step):
+    """Disturb only the outgoing map. Never mutate the mapper's working estimate."""
+    if not height_bias and not map_dx:
+        return estimate
+    return replace(estimate, surfaces=tuple(
+        replace(s, xmin=s.xmin + map_dx, xmax=s.xmax + map_dx,
+                z=s.z + (height_bias if s.id == bias_step <= estimate.steps else 0.))
+        for s in estimate.surfaces))
+
+
 class LidarSession:
-    def __init__(self, config, out, *, map_delay_ms=0.):
+    def __init__(self, config, out, *, map_delay_ms=0., height_bias=0., map_dx=0., bias_step=9):
+        if not np.isfinite([height_bias, map_dx]).all() or (height_bias and bias_step < 1):
+            raise ValueError('invalid LiDAR map bias')
+        self.bias = height_bias, map_dx, bias_step
         self.map_delay_s = map_delay_ms/1000
         self.available = None
         self.pending = deque()
@@ -322,6 +335,7 @@ class LidarSession:
         current = self.mapper.observe(t, origin, points)
         self.cost_ms.append((perf_counter()-start)*1000)
         if current is not old:
+            current = biased_map(current, *self.bias)
             # Acquire the first map before starting the walk. Online results
             # have separate scan and release timestamps.
             ready = t if old is None else t+self.map_delay_s

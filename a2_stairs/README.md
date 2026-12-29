@@ -24,20 +24,61 @@ python -m a2_stairs.auto_run --steps 20 --seed 2026
 
 ## V4 自适应雷达上楼与冻结策略
 
-用相同的 20 级楼梯、LiDAR、延迟和控制参数比较原控制器 B0 与五维策略。将 `ck` 指向 R5-B 的冻结 `policy.pt` 文件。省略 `--policy` 时直接使用原控制器。
+在工作树根目录用 Bash 运行以下示例，`ck` 指向 R5-B 的冻结策略。前两条命令在相同的 20 级楼梯上分别运行原控制器 B0 和五维调参策略，最后一条命令交叉测试地面摩擦与控制预算。每次调用单独归档。
 
 ```bash
-ck=logs/r5_continue/20261229T022848Z_B9HCBB/train/check-000030/policy.pt
-opts=(--controller v4 --terrain lidar --steps 20 --target-speed .30 --delay-profile stress --control-guard --sparse-cost)
+source .venv-a2/bin/activate
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 CUDA_VISIBLE_DEVICES=""
+ck=logs/r5_continue/20261229T022848Z_B9HCBB/train/check-000040/policy.pt
+opts=(--controller v4 --terrain lidar --steps 20 --target-speed .30 --delay-profile stress
+      --control-mu .25 --control-guard --sparse-cost)
 python -m a2_stairs.run "${opts[@]}"
 python -m a2_stairs.run "${opts[@]}" --policy "$ck"
 python -m scripts.eval_v4_guard --checkpoint "$ck" --workers 2 --sparse-cost
 ```
 
 - **观测与动作。** 共享 Actor 使用 `up` 任务编码，输入来自延迟反馈和指令预测。地图来自模拟 LiDAR。训练场景的真实摩擦系数不进入策略。V4 与 V3 的状态代价倍率均为 0.5–2。V4 的力和力增量代价目标取 `exp(log(2) × clip(0.16 × raw, 0, 1))`，保留原有平滑、变化限幅和历史倍率编码。`--v4-force-max 400` 可在仿真中复现 V3 的宽范围映射，有导致 WBC 无解的风险。
-- **低摩擦。** 在两组命令中同时添加 `--plant-friction .35 --control-mu .25` 可固定一组低摩擦参数。后者是 MPC 与 WBC 共用的先验预算，默认 0.32。配对脚本交叉测试两种真实摩擦与两种固定预算，在 `logs/v4_guard/` 下分次保存配置、结果与差值。
+- **低摩擦。** 在前两条命令中同时添加 `--plant-friction .35` 可指定低摩擦地面。独立的 `--control-mu` 是 MPC 与 WBC 共用的先验预算。配对脚本在 `logs/v4_guard/` 下分次保存配置、结果与差值。
 - **保护与计时。** `--control-guard` 根据延迟测量请求站停，在计算 WBC 前检查力计划年龄、支撑相位和摩擦预算。`--sparse-cost` 仅改变 PreviewMPC 代价矩阵的存储和更新方式。两项均为显式开关。策略异常、超时或调参求解故障时停用调参并恢复原代价。WBC 无解时终止仿真。查看 `summary.json` 的 `control_guard.wall` 区分控制周期、MPC、WBC 和 Actor 实际耗时。仿真时间上的计划有效性不能证明实机满足时限。
-- **判定。** 启用保护或加载 V4 策略后，`policy_pass` 结合关节限速、接触及控制检查判定，`v4_assessment` 记录原因，`legacy_pass` 保留原策略判定。冻结评估可调用 `eval_tuning.run_v4_episode(policy, source, folder, scenario=...)`，用 `policy=None` 运行 B0。它使用 4 ms 电机指令延迟与 2 ms 反馈延迟的 `stress` 配置，`scenario` 接收附加命令行参数。
+- **判定。** 启用保护或加载 V4 策略后，`policy_pass` 结合关节限速、接触及控制检查判定，`v4_assessment` 记录原因，`legacy_pass` 保留原策略判定。训练采样与冻结评估共用 `eval_tuning.run_v4_episode(policy, source, folder, scenario=..., steps=20)`，用 `policy=None` 运行 B0。它固定目标速度和 `stress` 延迟，`scenario` 接收附加命令行参数。
+
+### 同步训练配置与单次仿真的区别
+
+| 设置 | 单独运行 `a2_stairs.run --controller v4` | 雷达上楼共享训练及上面的 `opts` |
+|---|---|---|
+| 目标速度 | 0.25 m/s | 0.30 m/s |
+| 延迟配置 | `reference`，指令延迟 2 ms | `stress`，指令延迟 4 ms |
+| 控制摩擦预算 | 0.32 | 0.25 |
+| 支撑与时效检查、稀疏代价 | 默认关闭 | 均开启 |
+| 感知、规划与求力 | 默认同步，可分别开启异步规划与异步求力 | 同步 |
+
+以上两种延迟配置均启用预测补偿，默认反馈延迟 2 ms，地图延迟 220 ms。单独仿真只从检查点加载 Actor，仿真选项需显式给出。
+
+**感知扰动与接触高度修正。** 在上面的 Bash 环境里，以下命令给模拟雷达估计的第 9 级踏面加入高度偏差，给地图加入水平偏差，单位均为米。物理楼梯保持不变。
+
+```bash
+python -m a2_stairs.run "${opts[@]}" --policy "$ck" --bias-step 9 \
+  --lidar-height-bias .005 --lidar-map-dx .01 --contact-height-align
+```
+
+两个雷达偏差选项仅用于 V4。`--contact-height-align` 需要 V4、`--control-guard` 和延迟补偿。它利用同一踏面连续四帧的延迟载荷和足端位置，在预测失去接触或足底明显穿入踏面时校正后续预测模型。雷达地图、规划轨迹和触地确认逻辑保持不变。查看 `summary.json` 中的 `contact_height_align.events` 了解修正记录。
+
+### 独立仿真中的异步控制
+
+沿用上面的 `opts` 和 `ck`。异步规划和异步求力可以单独或同时启用，也可以叠加雷达地图偏差和接触高度修正。最后一条命令使用与同步示例相同的感知扰动。
+
+```bash
+python -m a2_stairs.run "${opts[@]}" --policy "$ck" --async-planning
+python -m a2_stairs.run "${opts[@]}" --policy "$ck" --async-force
+python -m a2_stairs.run "${opts[@]}" --policy "$ck" --async-planning --async-force
+python -m a2_stairs.run "${opts[@]}" --policy "$ck" --async-planning --async-force \
+  --bias-step 9 --lidar-height-bias .005 --lidar-map-dx .01 --contact-height-align
+```
+
+- `--async-planning` 需要 V4 和 `--control-guard`。首次建图与规划同步执行，之后扫描、滚动规划与接触高度修正触发的预测模型重建在后台线程运行。主循环在指定的四足支撑时刻核对候选轨迹、支撑与地图。模型重建期间如有地图或高度修正更新，主循环丢弃过时结果。重建超时或出错时请求站停。`contact_height_align.background_rebuilds` 记录后台任务状态，`max_wait_s` 按仿真源时间计算。关闭异步规划时，重建耗时记入 `synchronous_rebuild_ms`。
+- `--async-force` 需要 V4、`--control-guard` 和 `--sparse-cost`。独立进程提前求解 PreviewMPC，Actor 和 WBC 在主线程运行。地图或预测模型替换、进入站停时，旧力计划及在途求解结果失效。换相、旧计划到期或失效时仍可能阻塞等待求解。
+- 使用异步求力时，可在 Linux 上用 `python -c 'import os; print(sorted(os.sched_getaffinity(0)))'` 查看允许的 CPU 编号。例如允许使用 0–7 时，可追加 `--force-cpus 6 7`，为求力进程指定两个 CPU，控制线程使用剩余的 CPU。编号不可重复，至少为控制线程保留一个 CPU。
+- 在 `summary.json` 中，`async_planning.handoffs` 记录规划交接，`async_force.wall_receive_including_wait` 记录读取求解结果的耗时（含等待）。`control_guard.wall.tick` 测量从控制计算开始到发出指令的耗时，`issue_interval` 测量相邻两次发令的间隔，包含仿真推进与日志开销。实机时限需另行验证。
 
 ## R5 五类运动共享调参
 
@@ -48,7 +89,7 @@ python -m scripts.eval_v4_guard --checkpoint "$ck" --workers 2 --sparse-cost
 | walk | flat | 前后、四向、八向、随机方向与变向 |
 | turn | flat | 原地双向转动，逐步提高角速度 |
 | arc | flat | 前进转向、后退转向、多方向转向、反向曲线 |
-| up | run | V3 场景反馈，20 级，标称、低摩擦、地图误差与组合 |
+| up | run | V3 场景地图或 V4 自适应雷达，标称、低摩擦、地图误差与组合 |
 | down | down_run、auto_run | 倒退下行 3、6、10、20 级，最高档混入自动转身和恢复行走 |
 
 策略输入保留原 158 维，追加机身坐标系目标平面速度、目标偏航角速度、偏航角速度误差、任务与 MPC 类型编码、预测时域四足支撑占比，共 173 维。平地与倒退下楼的状态代价倍率为 0.8–1.25，力及力变化倍率为 1–2。V3 上楼训练保留 r4 的 0.5–2 和 1–400 倍映射。原始高斯动作标准差均为 0.25。动作先平滑限幅，再提交给原求解器。零动作从重置状态保持原始代价。自动路线切换 MPC 时清除参数偏移和观测历史，保留 10 Hz 决策时钟。运行 `python -m a2_stairs.r5_sensitivity` 可复测四个新增任务的短程倍率探针。
@@ -62,7 +103,7 @@ python -m a2_stairs.train_r5 --resume "$ck" --steps-per-task 220 --updates 5 --w
 python -m a2_stairs.train_r5 --resume "$ck" --audit --updates 1 --wall-seconds 1800
 ```
 
-`--audit` 只进行冻结评估，不推进课程。常规 `--resume` 续训还会校验训练源码与配置，跨版本检查点可先做冻结评估，不能绕过恢复校验。R5 策略用 `a2_stairs.r5_ppo.load_policy` 加载，平地和倒退下楼经 `motion_env.run_motion`，V3 上楼训练与课程评估经 `eval_tuning.run_episode(..., task='up')`。V4 入口单独使用冻结策略，不改变共享训练课程。
+`--audit` 只进行冻结评估，不推进课程。常规 `--resume` 续训还会校验训练源码与配置，跨版本检查点可先做冻结评估，不能绕过恢复校验。R5 策略用 `a2_stairs.r5_ppo.load_policy` 加载，平地和倒退下楼经 `motion_env.run_motion`，V3 上楼训练与课程评估经 `eval_tuning.run_episode(..., task='up')`，V4 迁移后上楼训练与评估经 `eval_tuning.run_v4_episode`。
 
 ### 从 R5-B 第 20 次更新续训
 
@@ -80,6 +121,36 @@ python -m a2_stairs.train_r5 --resume "$ck" --audit --updates 1 --wall-seconds 1
 
 ```bash
 .venv-a2/bin/python -m a2_stairs.train_r5 --resume "$ck" --seed 0 --workers 6 --steps-per-task 500 --eval-every 5 --updates 5 --wall-seconds 1800 --disk-mb 16384
+```
+
+### 从 R5-B 第 40 次更新迁移到 V4 雷达上楼
+
+在工作树根目录执行以下命令。脚本使用本地归档 `logs/r5_continue/20261229T022848Z_B9HCBB/train/` 的 `latest.pt` 和 `check-000040/policy.pt`。如需启用接触高度修正，在脚本名后加 `--contact-height-align`。
+
+```bash
+bash scripts/train_r5_v4.sh
+```
+
+脚本在 `logs/r5_v4/<UTC 时间>_<唯一后缀>/` 下保存父检查点、源码和资产快照、散列清单、命令及运行日志，再从快照目录调用 `python -m a2_stairs.train_r5 --migrate-v4 <父检查点的 latest.pt>`。迁移会校验两个检查点的 SHA-256、训练阶段与 Actor 参数，恢复 Actor、Critic、Adam 和随机数状态。上楼技能从 L3 重新练习，三个单项扰动回到首档、组合回到 C0，其他任务继承原课程状态。
+
+训练使用上表的同步 V4 配置，5 次更新后进行课程评估，再用 `--audit` 独立评估冻结策略。每次更新以 1250 个策略步为目标，行走、原地转向、行进间转向、上楼、倒退下楼分别占 15%、10%、15%、40%、20%。每次按整回合采样，五类任务等权更新同一个 Actor。查看 `train.exit`、`audit.exit` 及对应子目录内的 `status.json`、`check-*/validation.json`。
+
+**从快照恢复。** 以下示例为同一实验增加 5 次更新。按提示输入脚本打印的运行根目录绝对路径。恢复沿用原来选择的接触高度修正模式，保留相同的训练源码、种子、步数配额和评估间隔，不重复传入迁移选项。新结果写入独立目录，保留原快照供后续复现。
+
+```bash
+(
+  set -eu
+  python="$PWD/.venv-a2/bin/python"
+  read -r -p '输入 logs/r5_v4 下的运行目录绝对路径 ' root
+  cd "$root/source"
+  sha256sum --quiet -c "$root/manifest.sha256"
+  unset PYTHONPATH
+  export CUDA_VISIBLE_DEVICES="" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+  out=$(mktemp -d "$root/resume_$(date -u +%Y%m%dT%H%M%SZ)_XXXXXX")
+  "$python" -m a2_stairs.train_r5 --resume "$root/train/latest.pt" --out "$out/train" \
+    --seed 0 --workers 6 --steps-per-task 250 --eval-every 5 --updates 5 \
+    --wall-seconds 3600 --disk-mb 12288 > "$out/train.log" 2>&1
+)
 ```
 
 ## 运行

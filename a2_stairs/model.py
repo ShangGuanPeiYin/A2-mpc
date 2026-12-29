@@ -32,7 +32,7 @@ def tread_heights(steps, rise):
 
 
 def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None,
-                rise=.20, run_m=.20, origin=0., robot_only=False, solid=False):
+                rise=.20, run_m=.20, origin=0., robot_only=False, solid=False, visual_meshes=True):
     """Build the torque plant, or a planning scene from provider surface boxes.
 
     A supplied surface list is the sole source of collision geometry for the
@@ -49,6 +49,15 @@ def build_model(steps=20, dt=.002, model_path=None, *, surfaces=None,
         option = ET.SubElement(root, "option")
     option.attrib.update(timestep=str(dt), integrator="implicitfast", iterations="40")
     world = root.find("worldbody")
+    if not visual_meshes:
+        # Planning on the stock robot uses collision primitives and explicit
+        # inertias only. Never strip an unknown model's mesh or a sensor plant.
+        if model_path is not None or surfaces is None:
+            raise ValueError('mesh omission requires the stock planning model')
+        for body in world.iter('body'):
+            for geom in body.findall("geom[@class='visual']"):
+                body.remove(geom)
+        root.remove(root.find('asset'))
     actuator = ET.SubElement(root, "actuator")
     for leg in LEGS:
         foot = world.find(f".//geom[@name='{leg}_foot_collision']")

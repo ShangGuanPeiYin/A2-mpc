@@ -1,5 +1,7 @@
 """Whole-body inverse dynamics with contact, friction and torque constraints."""
 
+from functools import lru_cache
+
 import mujoco
 import numpy as np
 import quadprog
@@ -18,6 +20,27 @@ try:
     import pinocchio as pin
 except ImportError:
     pin = None
+
+
+_SMOOTH = .007**2
+
+
+@lru_cache(maxsize=16)
+def _cone_rows(count, mu):
+    # Automatic descent switches friction budgets between motion phases.
+    cone = np.array([[0, 0, 1], [0, 0, -1], [1, 1, mu], [1, -1, mu], [-1, 1, mu], [-1, -1, mu]])
+    rows = np.kron(np.eye(count), cone)
+    rows.setflags(write=False)
+    return rows
+
+
+@lru_cache(maxsize=10)
+def _force_cost(count, dynamic):
+    reg = np.tile([.032, .032, .018] if dynamic else [.012, .012, .002], count)**2
+    diag = np.diag(reg + _SMOOTH)
+    reg.setflags(write=False)
+    diag.setflags(write=False)
+    return reg, diag
 
 
 class WholeBodyController:
@@ -49,6 +72,7 @@ class WholeBodyController:
             self.pin_joints = np.asarray(
                 [self.pin_model.joints[self.pin_model.getJointId(j)].idx_v for j in joint_names]
             )
+            self.pin_positions = self.pin_joints + 1
         self.sites = [model.site(f"{leg}_foot").id for leg in LEGS]
         self.bodies = model.site_bodyid[self.sites]
         self.base = model.body("base_link").id
@@ -74,17 +98,18 @@ class WholeBodyController:
         q = np.empty(19)
         q[:3] = data.qpos[:3]
         q[3:7] = data.qpos[[4, 5, 6, 3]]
-        q[self.pin_joints + 1] = data.qpos[7:]
+        q[self.pin_positions] = data.qpos[7:]
         v = np.empty(18)
         v[:3] = rot.T @ data.qvel[:3]
         v[3:6] = data.qvel[3:6]
         v[self.pin_joints] = data.qvel[6:]
         a = np.empty(18)
-        a[:3] = rot.T @ qdd[:3] - np.cross(v[3:6], v[:3])
+        mujoco.mju_cross(a[:3], v[3:6], v[:3])
+        a[:3] = rot.T @ qdd[:3] - a[:3]
         a[3:6] = qdd[3:6]
         a[self.pin_joints] = qdd[6:]
         tau = pin.rnea(self.pin_model, self.pin_data, q, v, a)
-        out = np.r_[rot @ tau[:3], tau[3:6], tau[self.pin_joints]]
+        out = np.concatenate((rot @ tau[:3], tau[3:6], tau[self.pin_joints]))
         return out + self.model.dof_armature * qdd - data.qfrc_passive
 
     def compute(
@@ -154,15 +179,16 @@ class WholeBodyController:
                 desired[sl.stop-1] -= 100.*(jac[2]@data.qvel)
                 costs[sl.stop-1] = 2.0
         bias = self._inverse_dynamics(data, np.zeros(18), rot)
-        mujoco.mj_fullM(model, self.mass, data.qM)
+        if self.pin_model is not None:  # MuJoCo already filled self.mass above.
+            mujoco.mj_fullM(model, self.mass, data.qM)
         dynamics = np.column_stack((self.mass, -self.contact_jac[legs].reshape(-1, 18).T))
         torque = dynamics[6:]
         task *= costs[:, None]
         H = task.T @ task
         H.flat[:: n + 1] += 1.0e-7
         g = task.T @ (desired * costs)
-        reg = np.tile([0.012, 0.012, 0.002], count) ** 2
-        nominal = contact_forces[legs].copy()
+        reg, force_cost = _force_cost(count, dynamic)
+        nominal = contact_forces[legs]
         # Keep the touchdown anchor across other legs' transfers. A positive
         # drift calls for a positive ground reaction (the actuator applies
         # the opposite force to the foot). Leave net wrench to the base task.
@@ -170,26 +196,21 @@ class WholeBodyController:
         new = stance & ~self.supporting
         self.anchors[new] = positions[new]
         self.supporting[:] = stance
-        if dynamic:
-            reg = np.tile([.032, .032, .018], count)**2
-        else:
+        if not dynamic:
             nominal[:, :2] *= 0.1
         nominal[:, :2] += self.anchor_gain * (positions[legs] - self.anchors[legs])
         # Trade off MPC tracking, force slew and torque slew. The latter
         # includes the bias offset since tau = torque @ x + bias[6:].
-        smooth = 0.007**2
-        H[18:, 18:] += np.diag(reg + smooth)
-        g[18:] += reg * nominal.ravel() + smooth * self.last_forces[legs].ravel()
+        H[18:, 18:] += force_cost
+        g[18:] += reg * nominal.ravel() + _SMOOTH * self.last_forces[legs].ravel()
         H += 0.012**2 * torque.T @ torque
         g += 0.012**2 * torque.T @ (self.last_raw_tau - bias[6:])
         # quadprog uses C.T x >= b. First six rows enforce base dynamics.
-        mu = self.mu
-        cone = np.array([[0, 0, 1], [0, 0, -1], [1, 1, mu], [1, -1, mu], [-1, 1, mu], [-1, -1, mu]])
         A = np.zeros((30 + 6 * count, n))
         A[:6] = dynamics[:6]
         A[6:18] = torque
         A[18:30] = -torque
-        A[30:, 18:] = np.kron(np.eye(count), cone)
+        A[30:, 18:] = _cone_rows(count, self.mu)
         b = np.zeros(len(A))
         b[:6] = -bias[:6]
         b[6:18] = -self.limit - bias[6:]
@@ -199,9 +220,10 @@ class WholeBodyController:
             b[18:30] = np.maximum(b[18:30], -self.last_raw_tau-9.9+bias[6:])
         # Level transfers need a little more preload to avoid bouncing the
         # lightly loaded foot while its diagonal partner is already airborne.
-        floor = 22. if dynamic and np.ptp(foot_refs[:, 2]) < .10 else SUPPORT_MIN_N
         if self.joint_speeds is not None:
             floor = self.preview_min_n[legs]
+        else:
+            floor = 22. if dynamic and np.ptp(foot_refs[:, 2]) < .10 else SUPPORT_MIN_N
         b[30::6] = floor * weight
         b[31::6] = -MAX_WEIGHT_SHARE * self.normal_max * weight
         if self.joint_speeds is not None:

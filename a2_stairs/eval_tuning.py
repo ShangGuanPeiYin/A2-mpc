@@ -50,18 +50,18 @@ def run_episode(policy, source, mode, case, folder, *, scenario=None, task=None)
     return tuner.summary
 
 
-def run_v4_episode(policy, source, folder, *, scenario=None):
-    """Frozen shared actor or untuned V4 on the same delayed LiDAR simulator."""
+def run_v4_episode(policy, source, folder, *, scenario=None, steps=20):
+    """Sampled, frozen or untuned V4 policy on the same delayed LiDAR simulator."""
     parser = make_parser()
     folder = Path(folder)
     fixed = [
-        '--controller', 'v4', '--terrain', 'lidar', '--steps', '20',
+        '--controller', 'v4', '--terrain', 'lidar', '--steps', str(steps),
         '--target-speed', '.30', '--delay-profile', 'stress',
         '--timeout', str(TIMEOUT['full']-1.e-8), '--out', str(folder)]
     config = validate_args(parser, parser.parse_args([*fixed, *(scenario or ())]))
     stress = Timing.resolve(parser.parse_args(fixed), PLANT_DT, True)
     if (config.controller != 'v4' or config.out != folder or config.policy is not None
-            or config.steps != 20 or config.target_speed != .30
+            or config.steps != steps or config.target_speed != .30
             or Timing.resolve(config, PLANT_DT, True) != stress):
         raise ValueError('scenario cannot replace the fixed V4 evaluation setup')
     tuner = None if policy is None else Tuner(policy, source=source, task='up')

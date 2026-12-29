@@ -30,6 +30,27 @@ from .tuning import FORCE_RAW_SCALE, V4_FORCE_MAX
 PLANT_DT = .002
 
 
+def _check_lidar_mode(args):
+    if args.force_cpus is not None:
+        if not args.async_force:
+            raise ValueError('--force-cpus requires --async-force')
+        from .async_force import cpu_partition
+        cpu_partition(args.force_cpus)
+    if args.async_force and (args.controller != 'v4' or not args.control_guard or not args.sparse_cost):
+        raise ValueError('--async-force requires V4 with --control-guard and --sparse-cost')
+    if args.async_planning and (args.controller != 'v4' or not args.control_guard):
+        raise ValueError('--async-planning requires V4 with --control-guard')
+    if args.contact_height_align and (args.controller != 'v4' or not args.control_guard):
+        raise ValueError('--contact-height-align requires V4 with --control-guard')
+    if args.lidar_height_bias or args.lidar_map_dx:
+        if args.controller != 'v4':
+            raise ValueError('LiDAR perturbations require V4')
+        if not np.isfinite([args.lidar_height_bias, args.lidar_map_dx]).all():
+            raise ValueError('LiDAR perturbations must be finite')
+        if args.lidar_height_bias and not 1 <= args.bias_step <= args.steps:
+            raise ValueError('--bias-step must identify a tread')
+
+
 def simulate(args, tuner=None):
     # Retain compatibility with pre-QP experiment scripts passing a Namespace.
     defaults = dict(solid=False, fault=None, fault_at=7., terrain=None, lidar_range=2.5, lidar_noise=.002, lidar_dropout=.05,
@@ -38,8 +59,11 @@ def simulate(args, tuner=None):
                     mpc_horizon=20, plant_friction=FRICTION, control_mu=None, map_dx=0.,
                     height_bias=0., bias_step=2, refine_height=False,
                     shift_time=Planner.shift_time, swing_time=Planner.swing_time,
-                    sparse_cost=False, control_guard=False, v4_force_max=None)
+                    sparse_cost=False, control_guard=False, v4_force_max=None,
+                    async_planning=False, async_force=False, force_cpus=None,
+                    lidar_height_bias=0., lidar_map_dx=0., contact_height_align=False)
     args = argparse.Namespace(**(defaults | vars(args)))
+    _check_lidar_mode(args)
     if tuner is not None:
         if args.controller == 'v4':
             if tuner.task != 'up' or args.terrain == 'scene':
@@ -64,6 +88,8 @@ def simulate(args, tuner=None):
     if scanning and (not dynamic or args.map_dx or args.height_bias or args.refine_height):
         raise ValueError("LiDAR requires V3 or V4 without map bias or contact-based height refinement")
     timing = Timing.resolve(args, PLANT_DT, scanning)
+    if args.contact_height_align and not timing.compensate:
+        raise ValueError('--contact-height-align requires delay compensation')
     if args.control_mu is None:
         args.control_mu = .32 if dynamic else CONTROL_MU
     if not np.isscalar(args.scene_rise) and not scanning:
@@ -102,7 +128,11 @@ def simulate(args, tuner=None):
     if scanning:
         extension_times = []
         config = ScanConfig(args.lidar_range, args.lidar_noise, args.lidar_dropout, args.lidar_seed)
-        lidar = LidarSession(config, args.out, map_delay_ms=timing.map_ms)
+        perturb = {}
+        if args.lidar_height_bias or args.lidar_map_dx:
+            perturb = dict(height_bias=args.lidar_height_bias, map_dx=args.lidar_map_dx,
+                           bias_step=args.bias_step)
+        lidar = LidarSession(config, args.out, map_delay_ms=timing.map_ms, **perturb)
         feedback = Feedback(round(timing.feedback_ms/(1000*PLANT_DT)))
         if timing.compensate:
             preview = TorquePreview(timing, PLANT_DT, robot.actuator_ctrlrange[:, 1])
@@ -143,8 +173,16 @@ def simulate(args, tuner=None):
             settings["state_source"] = "delayed_simulator_ground_truth"
     if adaptive:
         settings.update(fault=args.fault, fault_at_s=args.fault_at)
+        if args.contact_height_align:
+            settings.update(contact_height_align=True)
+        if args.lidar_height_bias or args.lidar_map_dx:
+            settings.update(lidar_height_bias_m=args.lidar_height_bias, lidar_map_dx_m=args.lidar_map_dx)
         if guard:
             settings.update(control_guard=True)
+        if args.async_force:
+            settings.update(async_force=True, force_cpus=args.force_cpus)
+        if args.async_planning:
+            settings.update(async_planning=True)
         if tuner is not None:
             settings.update(policy_source=tuner.source, policy_task=tuner.task,
                             policy_force_max=tuner.force_max, policy_force_scale=FORCE_RAW_SCALE,
@@ -153,6 +191,10 @@ def simulate(args, tuner=None):
         settings.update(sparse_cost=True)
     (ev.out / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     foot_ids = [robot.site(leg + '_foot').id for leg in LEGS]
+    alignment = None
+    if args.contact_height_align:
+        from .contact_height import ContactHeight
+        alignment = ContactHeight(robot, foot_ids)
     plant_foot_ids = [model.site(leg + '_foot').id for leg in LEGS]
     root = robot.body('base_link').id
     reason = 'simulation time limit'
@@ -160,12 +202,19 @@ def simulate(args, tuner=None):
     last_stage = None
     planning_times = []
     tick_times = []
+    command_times = []
+    failed_tick = tick_start = None
     if dynamic:
         trace = MotionTrace(speed_limits(robot))
     planner = None
+    background = None
     hold_since = None
     hold_verified = False
     consecutive_mpc_failures = 0
+    if args.async_force:
+        from .async_force import AsyncForce
+        mpc = AsyncForce(mpc, force_cpus=args.force_cpus)
+        force_generation = None
     try:
         if scanning:
             stair = lidar.update(model, data)
@@ -176,6 +225,11 @@ def simulate(args, tuner=None):
             planner = planner_type(stair, feet, base, model=planning_geometry, speed=args.target_speed,
                                      gait=args.gait, prior=prior, horizon=args.mpc_horizon)
             planning_times.append(time.perf_counter()-started)
+            if args.async_planning:
+                from .async_planning import AsyncPlanning
+                background = AsyncPlanning(lidar, model)
+                if alignment:
+                    alignment.pool = background.pool
         else:
             planner = Planner(stair, feet, base, model=planning_geometry)
             planner.shift_time = args.shift_time
@@ -187,7 +241,14 @@ def simulate(args, tuner=None):
                 measurement = feedback.sample(data.qpos, data.qvel, foot_loads(model, data, foot_index))
                 fault = args.fault if data.time >= args.fault_at else None
                 updated = stair
-                if not adaptive or not planner.braking:
+                if background:
+                    adopted = background.poll(data, planner, measurement[2], fault)
+                    if adopted is not None:
+                        planning_geometry, elapsed = adopted
+                        stair = updated = planner.stairs
+                        planning_times.append(elapsed)
+                        extension_times.append(elapsed*1000)
+                elif not adaptive or not planner.braking:
                     try:
                         if fault != 'dropout':
                             updated = lidar.update(model, data)
@@ -210,7 +271,11 @@ def simulate(args, tuner=None):
                 measured_loads = measurement[2]
                 if preview:
                     begin = time.perf_counter()
-                    measurement = preview.predict(planning_geometry, measurement)
+                    if alignment:
+                        measurement = alignment.predict(state.time-timing.feedback_ms*.001, planner,
+                                                        stair, planning_geometry, preview, measurement)
+                    else:
+                        measurement = preview.predict(planning_geometry, measurement)
                     prediction_ms.append(1000*(time.perf_counter()-begin))
                 state.qpos[:], state.qvel[:], loads = measurement
                 mujoco.mj_forward(robot, state)
@@ -246,6 +311,15 @@ def simulate(args, tuner=None):
             if guard and state.time >= timing.feedback_ms*.001 - 1.e-9:
                 guard.check_support(measured_loads, planner)
             ref = planner.update(state.time, measured_feet, state.xpos[root].copy(), support, loads)
+            if args.async_force:
+                # Contact alignment can change the model used for this forecast
+                # without changing the planner's terrain or support schedule.
+                predictor = preview.model if alignment else None
+                if force_generation is not None and (stair is not force_generation[0]
+                                                     or planner.braking != force_generation[1]
+                                                     or predictor is not force_generation[2]):
+                    mpc.invalidate(state.time)
+                force_generation = (stair, planner.braking, predictor)
             if adaptive:
                 previous = len(mpc.times)
             forces = (mpc.compute(state, ref) if tuner is None else
@@ -267,7 +341,11 @@ def simulate(args, tuner=None):
             # Keep the same schedule and scoring clock with or without prediction.
             command = preview.command(torque) if preview else torque
             data.ctrl[:] = motor.step(command)
-            tick_times.append(time.perf_counter()-tick_start)
+            issued = time.perf_counter()
+            tick_times.append(issued-tick_start)
+            tick_start = None
+            if guard:
+                command_times.append(issued)
             mujoco.mj_step(model, data)
             # Refresh positions and contact loads at the new time for planning and evaluation.
             mujoco.mj_forward(model, data)
@@ -300,14 +378,30 @@ def simulate(args, tuner=None):
                 reason = failure
                 break
     except RuntimeError as err:
+        if tick_start is not None:
+            failed_tick = time.perf_counter()-tick_start
         reason = str(err)
         runtime_error = not reason.startswith(('landing timeout', 'support recovery timeout',
                                                'support unavailable'))
+    finally:
+        try:
+            if background:
+                background.close()
+        finally:
+            if args.async_force:
+                mpc.close()
     if estimator:
         (ev.out / "corrections.json").write_text(json.dumps(corrections, indent=2)+"\n")
     extra = trace.finish(ev.out, mpc) if dynamic else None
+    if alignment:
+        extra.update(contact_height_align=alignment.summary())
+    if args.async_force:
+        extra['async_force'] = mpc.summary()
+    if background:
+        extra['async_planning'] = background.summary()
     if guard:
-        extra.update(control_guard=guard.summary(tick_times, mpc.times, trace.frames, tuner))
+        extra.update(control_guard=guard.summary(tick_times, mpc.times, trace.frames, tuner,
+                                              command_times=command_times, failed_tick=failed_tick))
     if dynamic and planner is not None:
         extra.update(crawl_fallback=planner.fallback_used, landing_replans=planner.replans, release_delay_s=planner.delayed_ticks*planner.dt,
                      touchdown_recoveries=planner.recoveries)
@@ -421,11 +515,23 @@ def make_parser():
                         help='V4 policy force and force-rate cost ceiling (default 2, legacy 400)')
     parser.add_argument('--sparse-cost', action='store_true', help='use sparse PreviewMPC cost updates')
     parser.add_argument('--control-guard', action='store_true', help='enable V4 contact and command checks')
+    parser.add_argument('--async-planning', action='store_true', help='V4 background sensing and planning')
+    parser.add_argument('--async-force', action='store_true', help='V4 background sparse force planning')
+    parser.add_argument('--force-cpus', type=int, nargs='+', metavar='CPU',
+                        help='Linux CPU IDs for --async-force. Control uses the remaining allowed CPUs')
+    parser.add_argument('--lidar-height-bias', type=float, default=0., help='Mapped V4 tread height error in metres')
+    parser.add_argument('--lidar-map-dx', type=float, default=0., help='Mapped V4 horizontal error in metres')
+    parser.add_argument('--contact-height-align', action='store_true',
+                        help='Align V4 delay prediction heights to measured supports')
     return parser
 
 
 def validate_args(parser, args):
     """Use the same scene, sensor and timing validation in CLI and frozen evaluations."""
+    try:
+        _check_lidar_mode(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.policy is not None:
         if args.controller == 'v3' and args.terrain != 'lidar':
             args.terrain = 'scene'
@@ -439,7 +545,9 @@ def validate_args(parser, args):
         parser.error('--control-guard requires V4')
     if args.fault and (args.controller != 'v4' or not np.isfinite(args.fault_at) or args.fault_at < 0):
         parser.error('Faults require V4 and a nonnegative start time')
-    check_motor_options(parser, args)
+    timing = check_motor_options(parser, args)
+    if args.contact_height_align and not timing.compensate:
+        parser.error('--contact-height-align requires delay compensation')
     if args.terrain is None:
         args.terrain = 'lidar' if args.controller != 'v2' else 'scene'
     if args.controller == 'v4' and args.terrain != 'lidar':

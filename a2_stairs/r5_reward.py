@@ -50,9 +50,15 @@ def score(task, m, t, row, *, loss_mode='linear'):
         rate = np.where(excessive, 200., 25.+75.*duration/CONTINUOUS_LIMIT)
         loss = -DT*lost*np.where((force >= 1.).sum(axis=1) < 2, 400., rate)
     physics = np.column_stack((DT*costs, DT*yaw, DT*track, loss, impact, DT*progress))
-    log_gain = np.log(alpha)/np.log([2.,2.,2.,400.,400.])
+    # The LiDAR curriculum uses 1–2x force gains. Match the existing penalty
+    # at the top of each range without changing legacy V3 or non-ascent rewards.
+    force_limit = 2. if task == 'up' and 'v4_assessment' in row else 400.
+    log_gain = np.log(alpha)/np.log([2.,2.,2.,force_limit,force_limit])
     terminal = np.zeros(len(alpha))
-    terminal[-1] = (5. if row['policy_pass'] else 1. if row['success'] else -15.)
+    if task == 'up' and 'v4_assessment' in row and row.get('assessment', {}).get('critical'):
+        terminal[-1] = -15.
+    else:
+        terminal[-1] = (5. if row['policy_pass'] else 1. if row['success'] else -15.)
     terms = np.column_stack((np.add.reduceat(physics, np.arange(0,n,STRIDE), axis=0),
                              -.0005*(log_gain**2).sum(1),
                              -.02*(np.diff(log_gain, axis=0, prepend=0.)**2).sum(1), terminal))

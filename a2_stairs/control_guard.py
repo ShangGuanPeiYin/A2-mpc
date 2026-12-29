@@ -71,13 +71,16 @@ class ControlGuard:
         self.max_age = max(self.max_age, age)
         self.previous = now
 
-    def summary(self, ticks, solves, frames, tuner):
+    def summary(self, ticks, solves, frames, tuner, *, command_times=(), failed_tick=None):
         return dict(control_mu=self.mu, max_plan_age_ms=1000*self.max_age,
                     longest_measured_under_two_s=self.longest_low*self.dt,
                     support_hold=self.hold, rejected=self.rejected,
+                    failed_tick_ms=1000*failed_tick if failed_tick is not None else None,
                     wall_sample_scope=dict(tick='issued commands', mpc='recorded solves',
+                                           issue_interval='between commands including plant and logs',
                                            wbc='completed frames', actor='all attempts'),
                     wall=dict(tick=_timing(ticks, self.dt),
+                              issue_interval=_timing(np.diff(command_times), self.dt),
                               mpc=_timing(solves, self.period),
                               wbc=_timing([frame[9] for frame in frames], self.dt),
                               actor=_timing(tuner.inference_times, min(tuner.timeout_s, DECIMATION*self.dt))
