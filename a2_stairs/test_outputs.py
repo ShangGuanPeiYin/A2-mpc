@@ -1,5 +1,6 @@
 """Output allocation must not overwrite a previous run or an explicit resume."""
 import contextlib
+import hashlib
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -48,12 +49,37 @@ class OutputTests(unittest.TestCase):
             simulate.assert_not_called()
 
     def test_policy_rejects_other_observation_sources(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            for options in (['--terrain', 'lidar'], ['--controller', 'v4'], ['--controller', 'v2']):
-                with patch('sys.argv', ['run', '--policy', 'unused.pt', *options]), \
-                        self.assertRaises(SystemExit) as err:
+        with TemporaryDirectory() as root:
+            path = Path(root)/'policy.pt'
+            path.touch()
+            for options, reason in ((['--controller', 'v3', '--terrain', 'lidar'], 'V3 with scene'),
+                                    (['--controller', 'v4', '--terrain', 'scene'], 'V4 requires LiDAR'),
+                                    (['--controller', 'v2'], 'V3 with scene')):
+                with patch('sys.argv', ['run', '--policy', str(path), *options]), \
+                        contextlib.redirect_stderr(io.StringIO()) as log, self.assertRaises(SystemExit) as err:
                     run.main()
                 self.assertEqual(err.exception.code, 2)
+                self.assertIn(reason, log.getvalue())
+
+    def test_v4_lidar_routes_shared_policy(self):
+        with TemporaryDirectory() as root:
+            path = Path(root)/'policy.pt'
+            argv = ['run', '--controller', 'v4', '--terrain', 'lidar',
+                    '--policy', str(path), '--out', str(Path(root)/'episode')]
+            with patch('sys.argv', argv), contextlib.redirect_stderr(io.StringIO()) as log, \
+                    self.assertRaises(SystemExit) as err:
+                run.main()
+            self.assertEqual(err.exception.code, 2)
+            self.assertIn('--policy file not found', log.getvalue())
+            path.write_bytes(b'frozen')
+            with patch('sys.argv', argv), patch('a2_stairs.r5_ppo.load_policy') as load, \
+                    patch.object(run, 'simulate', return_value=True) as simulate:
+                self.assertEqual(run.main(), 0)
+            load.assert_called_once_with(path)
+            args, tuner = simulate.call_args.args
+            self.assertEqual((args.controller, args.terrain, tuner.task), ('v4', 'lidar', 'up'))
+            self.assertIs(tuner.policy, load.return_value)
+            self.assertEqual(tuner.source, hashlib.sha256(b'frozen').hexdigest())
 
     def test_batch_resume(self):
         with TemporaryDirectory() as root, patch.object(outputs, 'LOGS', Path(root)), \

@@ -17,13 +17,14 @@ from .lidar import LidarSession, ScanConfig
 from .model import CONTROL_MU, FRICTION, LEGS, build_model, initialize, tread_heights
 from .motor import MotorResponse
 from .latency import Feedback, Timing, TorquePreview, foot_loads
-from .mpc import ForceMPC, PreviewMPC
+from .mpc import FORCE_ALPHA_MAX, ForceMPC, PreviewMPC
 from .dynamic import DynamicPlanner
 from .adaptive import AdaptivePlanner, speed_limits
 from .gait_reference import DEFAULT_REFERENCE, load_reference
 from .outputs import new_run, simulation_files
 from .planner import Planner
 from .terrain import StairModel, TouchdownHeightFilter
+from .tuning import FORCE_RAW_SCALE, V4_FORCE_MAX
 
 
 PLANT_DT = .002
@@ -36,16 +37,25 @@ def simulate(args, tuner=None):
                     controller='v2', gait='auto', target_speed=.25, gait_reference=DEFAULT_REFERENCE,
                     mpc_horizon=20, plant_friction=FRICTION, control_mu=None, map_dx=0.,
                     height_bias=0., bias_step=2, refine_height=False,
-                    shift_time=Planner.shift_time, swing_time=Planner.swing_time)
+                    shift_time=Planner.shift_time, swing_time=Planner.swing_time,
+                    sparse_cost=False, control_guard=False, v4_force_max=None)
     args = argparse.Namespace(**(defaults | vars(args)))
     if tuner is not None:
-        # The r4 policy was trained on V3 with direct scene feedback.
-        if args.controller != 'v3' or args.terrain == 'lidar':
-            raise ValueError('policy requires V3 with scene terrain')
-        args.terrain = 'scene'
+        if args.controller == 'v4':
+            if tuner.task != 'up' or args.terrain == 'scene':
+                raise ValueError('V4 requires a shared ascent policy and LiDAR')
+            args.terrain = 'lidar'
+        elif args.controller == 'v3' and args.terrain != 'lidar':
+            args.terrain = 'scene'
+        else:
+            raise ValueError('policy requires V3 with scene terrain or V4 with LiDAR')
         tuner.reset()
+        if args.controller == 'v4':
+            tuner.force_max = V4_FORCE_MAX if args.v4_force_max is None else args.v4_force_max
     adaptive = args.controller == 'v4'
     dynamic = args.controller in ('v3', 'v4')
+    if args.control_guard and not adaptive:
+        raise ValueError('contact and command guard requires V4')
     if args.fault and not adaptive:
         raise ValueError("Fault injection requires V4")
     if adaptive and args.terrain == 'scene':
@@ -100,11 +110,16 @@ def simulate(args, tuner=None):
         foot_index = {model.geom(f'{leg}_foot_collision').id: i for i, leg in enumerate(LEGS)}
     if dynamic:
         prior = load_reference(args.gait_reference, args.target_speed)
-        mpc = PreviewMPC(robot, mu=args.control_mu, horizon=args.mpc_horizon)
+        mpc = PreviewMPC(robot, mu=args.control_mu, horizon=args.mpc_horizon,
+                         sparse_cost=args.sparse_cost)
     else:
         mpc = ForceMPC(model, mu=args.control_mu)
     wbc = WholeBodyController(robot, dynamics=args.dynamics, mu=args.control_mu,
                               joint_speeds=speed_limits(robot) if adaptive else None)
+    guard = None
+    if args.control_guard:
+        from .control_guard import ControlGuard
+        guard = ControlGuard(mpc, wbc, PLANT_DT)
     ev = Evaluator(model, data, args.out)
     settings = dict(controller=args.controller, steps=args.steps, dx_m=args.dx, dy_m=args.dy, yaw_deg=args.yaw_deg,
                     timestep_s=model.opt.timestep, mpc_period_s=mpc.period,
@@ -128,8 +143,17 @@ def simulate(args, tuner=None):
             settings["state_source"] = "delayed_simulator_ground_truth"
     if adaptive:
         settings.update(fault=args.fault, fault_at_s=args.fault_at)
+        if guard:
+            settings.update(control_guard=True)
+        if tuner is not None:
+            settings.update(policy_source=tuner.source, policy_task=tuner.task,
+                            policy_force_max=tuner.force_max, policy_force_scale=FORCE_RAW_SCALE,
+                            policy_feedback='predicted' if preview else 'measured')
+    if args.sparse_cost:
+        settings.update(sparse_cost=True)
     (ev.out / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
     foot_ids = [robot.site(leg + '_foot').id for leg in LEGS]
+    plant_foot_ids = [model.site(leg + '_foot').id for leg in LEGS]
     root = robot.body('base_link').id
     reason = 'simulation time limit'
     runtime_error = False
@@ -217,6 +241,10 @@ def simulate(args, tuner=None):
             if preview:
                 confirmed &= measured_loads >= 1.
             support = stair.associate_contacts(measured_feet, confirmed)
+            # Feedback repeats the reset frame until the first sample arrives.
+            # Count it only on arrival, then count each new measurement once.
+            if guard and state.time >= timing.feedback_ms*.001 - 1.e-9:
+                guard.check_support(measured_loads, planner)
             ref = planner.update(state.time, measured_feet, state.xpos[root].copy(), support, loads)
             if adaptive:
                 previous = len(mpc.times)
@@ -227,6 +255,8 @@ def simulate(args, tuner=None):
                                             if mpc.status.startswith('fallback') else 0)
                 if consecutive_mpc_failures >= 3:
                     planner.request_hold('consecutive MPC failures')
+            if guard:
+                guard.check_plan(state.time, ref.stance, forces, mpc)
             begin = time.perf_counter()
             torque = wbc.compute(state, ref.feet, ref.foot_vel, ref.foot_acc,
                                  ref.base_pos, ref.base_rot, ref.base_vel, ref.stance, forces,
@@ -248,7 +278,7 @@ def simulate(args, tuner=None):
             if dynamic:
                 trace.append(data, ref, ev, elapsed, command, torque)
                 if tuner is not None:
-                    tuner.record(data, ref, ev, mpc, wbc)
+                    tuner.record(data, ref, ev, mpc, wbc, plant=model, sites=plant_foot_ids)
             if args.verbose and (last_stage != (ref.stage, ref.leg, ref.target_id)):
                 print(f'{data.time:7.3f} {ref.stage} leg={ref.leg} surface={ref.target_id} '
                       f'base={data.xpos[root].round(3)} supports={ev.support_ids}', flush=True)
@@ -276,6 +306,8 @@ def simulate(args, tuner=None):
     if estimator:
         (ev.out / "corrections.json").write_text(json.dumps(corrections, indent=2)+"\n")
     extra = trace.finish(ev.out, mpc) if dynamic else None
+    if guard:
+        extra.update(control_guard=guard.summary(tick_times, mpc.times, trace.frames, tuner))
     if dynamic and planner is not None:
         extra.update(crawl_fallback=planner.fallback_used, landing_replans=planner.replans, release_delay_s=planner.delayed_ticks*planner.dt,
                      touchdown_recoveries=planner.recoveries)
@@ -305,13 +337,19 @@ def simulate(args, tuner=None):
                          planned_min_nosing_m=planner.plan_toe,
                          planned_clearance_below_15mm=planner.clearance_warning,
                          schedule=[dict(mode=s.mode,duration_s=s.ticks*PLANT_DT) for s in planner.strides])
-    if tuner is not None:
+    if tuner is not None or adaptive:
         extra.update(runtime_error=runtime_error, goal_x_m=float(planner.pose[planner.stop, 0])
                      if planner is not None else None)
     summary = ev.finish(data, reason=reason, extra=extra)
     if tuner is not None:
         tuner.finish(ev.out, summary, args.steps == 20 and args.target_speed >= .20, mpc)
+    if adaptive and (guard or tuner is not None):
+        from .control_guard import assess_v4
+        summary.update(assess_v4(summary, ev.out, target_speed=args.target_speed))
+        (ev.out/'summary.json').write_text(json.dumps(summary, indent=2, allow_nan=False)+'\n')
     print(summary, flush=True)
+    if adaptive and (guard or tuner is not None):
+        return summary['policy_pass']
     return bool(ev.success and reason is None)
 
 
@@ -378,17 +416,27 @@ def make_parser():
     parser.add_argument('--scene-run', type=float, default=.20)
     parser.add_argument('--fault', choices=('dropout', 'planner-timeout'))
     parser.add_argument('--fault-at', type=float, default=7., help='Time of injected fault in seconds')
-    parser.add_argument('--policy', type=Path, help='frozen V3 online tuning checkpoint (scene terrain)')
+    parser.add_argument('--policy', type=Path, help='V3 scene policy or shared R5 actor with V4 LiDAR')
+    parser.add_argument('--v4-force-max', type=float, choices=(V4_FORCE_MAX, FORCE_ALPHA_MAX),
+                        help='V4 policy force and force-rate cost ceiling (default 2, legacy 400)')
+    parser.add_argument('--sparse-cost', action='store_true', help='use sparse PreviewMPC cost updates')
+    parser.add_argument('--control-guard', action='store_true', help='enable V4 contact and command checks')
     return parser
 
 
-def main():
-    parser = make_parser()
-    args = parser.parse_args()
+def validate_args(parser, args):
+    """Use the same scene, sensor and timing validation in CLI and frozen evaluations."""
     if args.policy is not None:
-        if args.controller != 'v3' or args.terrain == 'lidar':
-            parser.error('--policy requires --controller v3 with --terrain scene')
-        args.terrain = 'scene'
+        if args.controller == 'v3' and args.terrain != 'lidar':
+            args.terrain = 'scene'
+        elif args.controller != 'v4':
+            parser.error('--policy requires V3 with scene terrain or V4 with LiDAR')
+    if args.v4_force_max is not None and args.controller != 'v4':
+        parser.error('--v4-force-max requires V4')
+    if args.sparse_cost and args.controller == 'v2':
+        parser.error('--sparse-cost requires PreviewMPC')
+    if args.control_guard and args.controller != 'v4':
+        parser.error('--control-guard requires V4')
     if args.fault and (args.controller != 'v4' or not np.isfinite(args.fault_at) or args.fault_at < 0):
         parser.error('Faults require V4 and a nonnegative start time')
     check_motor_options(parser, args)
@@ -427,11 +475,27 @@ def main():
         parser.error("--control-mu must be positive and no greater than nominal friction")
     if args.plant_friction <= 0 or not np.all(np.isfinite([args.plant_friction, args.height_bias, args.map_dx])):
         parser.error("test parameters must be finite and friction positive")
+    return args
+
+
+def main():
+    parser = make_parser()
+    args = validate_args(parser, parser.parse_args())
     tuner = None
     if args.policy is not None:
-        from .ppo import load_policy
+        if not args.policy.is_file():
+            parser.error(f'--policy file not found: {args.policy}')
         from .tuning import Tuner
-        tuner = Tuner(load_policy(args.policy), args.policy)
+        if args.controller == 'v4':
+            import hashlib
+            from .r5_ppo import load_policy
+            source = hashlib.sha256(args.policy.read_bytes()).hexdigest()
+            tuner = Tuner(load_policy(args.policy), source, task='up')
+            if hashlib.sha256(args.policy.read_bytes()).hexdigest() != source:
+                parser.error('--policy file changed while loading')
+        else:
+            from .ppo import load_policy
+            tuner = Tuner(load_policy(args.policy), args.policy)
     if args.out is None:
         args.out = new_run(f'{args.controller}_run')
     elif simulation_files(args.out):

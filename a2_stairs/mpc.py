@@ -202,7 +202,7 @@ class PreviewMPC(ForceMPC):
 
     dt = .06
 
-    def __init__(self, model, *, mu, horizon, preview_min_n=PREVIEW_MIN_N):
+    def __init__(self, model, *, mu, horizon, preview_min_n=PREVIEW_MIN_N, sparse_cost=False):
         self.preview_min_n = np.asarray(preview_min_n, dtype=float)
         self.horizon = horizon
         super().__init__(model, mu=mu)
@@ -228,22 +228,40 @@ class PreviewMPC(ForceMPC):
         self.cost = sparse.triu(sparse.block_diag((
             (self.rate_penalty + .010**2*np.eye(12*h))*10000.,
             sparse.diags(np.tile(weights**2, h), dtype=float))), format='csc')
+        # The only off-diagonal cost is between the same force component
+        # at adjacent nodes. Its gain is strictly positive for every action.
+        # Compact P once, never A (its initial zeros can become nonzero).
+        self.sparse_cost = sparse_cost
+        if sparse_cost:
+            self.cost.eliminate_zeros()
         self.q = np.zeros(24*h)
         self.last_time = None
         self._base_cost = self.cost.copy()
         self._base_matrix = self.matrix.copy()
-        # Keep the explicit zeros of the upper triangular force block. OSQP
-        # expects every Px update in exactly the same CSC order as setup.
+        # OSQP expects every Px update in exactly the same CSC order as setup.
         n = 12*h
         ptr = self.cost.indptr
-        if (not np.array_equal(np.diff(ptr), np.r_[np.arange(1, n+1), np.ones(n, int)])
-                or not np.array_equal(self.cost.indices, np.r_[np.tril_indices(n)[1], np.arange(n, 2*n)])):
+        if sparse_cost:
+            counts = np.ones(2*n, int)
+            counts[12:n] = 2
+            pairs = np.column_stack((np.arange(n-12), np.arange(12, n)))
+            rows = np.r_[np.arange(12), pairs.ravel(), np.arange(n, 2*n)]
+        else:
+            counts = np.r_[np.arange(1, n+1), np.ones(n, int)]
+            rows = np.r_[np.tril_indices(n)[1], np.arange(n, 2*n)]
+        if (not np.array_equal(np.diff(ptr), counts)
+                or not np.array_equal(self.cost.indices, rows)):
             raise TuningFault('unexpected MPC cost CSC layout')
         self._force_diag = ptr[1:n+1] - 1
-        self._force_off = ptr[12:n] + np.arange(n-12)
+        self._force_off = self._force_off_slots()
         self._state = n + 12*np.arange(h)[:, None] + [2, 3, 4, 6, 7]
         self._slots = ptr[self._state]
         self._dirty = False
+
+    def _force_off_slots(self):
+        n = 12*self.horizon
+        starts = self.cost.indptr[12:n]
+        return starts.copy() if self.sparse_cost else starts + np.arange(n-12)
 
     def _cost_data(self, alpha):
         # For forces in 100 N units the symmetric block is f I + 4 b D.T D.
@@ -262,6 +280,8 @@ class PreviewMPC(ForceMPC):
                 or not np.all((ALPHA_LOWER <= alpha) & (alpha <= ALPHA_UPPER))):
             raise ValueError('invalid MPC multipliers')
         if not np.array_equal(alpha, self.requested):
+            if self.sparse_cost:
+                self._validate_structure()
             # A new proposal must not mask corruption from the previous solve.
             if not np.array_equal(self.cost.data, self._cost_data(self.requested)):
                 raise TuningFault('invalid QP objective before update')
@@ -293,7 +313,8 @@ class PreviewMPC(ForceMPC):
         if (self.q.shape != (2*n,) or not self.q.flags.writeable
                 or self.requested.shape != (ACTION_DIM,)
                 or not np.array_equal(self._force_diag, ptr[1:n+1] - 1)
-                or not np.array_equal(self._force_off, ptr[12:n] + np.arange(n-12))
+                or not np.array_equal(self._force_off, self._force_off_slots())
+                or not np.array_equal(self._state, n + 12*np.arange(self.horizon)[:, None] + [2, 3, 4, 6, 7])
                 or not np.array_equal(self._slots, ptr[self._state])):
             raise TuningFault('invalid QP structure or slots')
 

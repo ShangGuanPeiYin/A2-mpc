@@ -18,6 +18,7 @@ DECIMATION = 50
 LOG_LIMIT = np.log(ALPHA_MAX)
 FORCE_LOG_LIMIT = np.log(FORCE_ALPHA_MAX)
 FORCE_RAW_SCALE = 0.16
+V4_FORCE_MAX = 2.
 STEP_LIMIT = np.array([.16, .16, .16, .40, .40])
 
 
@@ -27,7 +28,7 @@ MOTION_FORCE_LIMIT = np.log(2.)
 MOTION_FORCE_SCALE = MOTION_STATE_LIMIT / MOTION_FORCE_LIMIT
 
 
-def filtered_action(offset, raw, task=None):
+def filtered_action(offset, raw, task=None, force_max=None):
     raw = np.asarray(raw, dtype=float)
     if any(np.shape(x) != (ACTION_DIM,) or not np.isfinite(x).all() for x in (offset, raw)):
         raise ValueError('invalid policy action')
@@ -37,6 +38,11 @@ def filtered_action(offset, raw, task=None):
         state_limit, force_limit, scale = MOTION_STATE_LIMIT, MOTION_FORCE_LIMIT, MOTION_FORCE_SCALE
     else:
         raise ValueError('invalid policy task')
+    if force_max is not None:
+        if task != 'up' or force_max not in (V4_FORCE_MAX, FORCE_ALPHA_MAX):
+            raise ValueError('invalid ascent force limit')
+        # Restrict the target range, keeping the R5 actor and gain history unchanged.
+        force_limit = np.log(force_max)
     target = np.r_[state_limit * np.tanh(raw[:3]),
                    force_limit * np.clip(scale * raw[3:], 0., 1.)]
     updated = offset + np.clip(.5*(target-offset), -STEP_LIMIT, STEP_LIMIT)
@@ -44,10 +50,14 @@ def filtered_action(offset, raw, task=None):
 
 
 def foot_velocities(mpc, data):
+    return _site_velocities(mpc.model, data, mpc.sites, mpc.jac)
+
+
+def _site_velocities(model, data, sites, jac):
     velocities = np.empty((4, 3))
-    for leg, site in enumerate(mpc.sites):
-        mujoco.mj_jacSite(mpc.model, data, mpc.jac, None, site)
-        velocities[leg] = mpc.jac @ data.qvel
+    for leg, site in enumerate(sites):
+        mujoco.mj_jacSite(model, data, jac, None, site)
+        velocities[leg] = jac @ data.qvel
     return velocities
 
 
@@ -80,6 +90,8 @@ class Tuner:
 
     def reset(self):
         self.offset = np.zeros(ACTION_DIM)
+        self.force_max = None
+        self.inference_times = []
         self.history = None
         self.disabled = False
         self.reason = self.disabled_at = self.summary = None
@@ -138,11 +150,14 @@ class Tuner:
     def _propose(self, data, ref, force, mpc):
         obs = self.observe(data, ref, force, mpc)
         start = time.perf_counter()
-        raw = np.asarray(self.policy(obs.copy()), dtype=float).copy()
-        elapsed = time.perf_counter() - start
+        try:
+            raw = np.asarray(self.policy(obs.copy()), dtype=float).copy()
+        finally:
+            elapsed = time.perf_counter() - start
+            self.inference_times.append(elapsed)
         if elapsed > self.timeout_s:
             raise TimeoutError(f'policy exceeded {self.timeout_s:g} seconds')
-        target, self.offset = filtered_action(self.offset, raw, self.task)
+        target, self.offset = filtered_action(self.offset, raw, self.task, self.force_max)
         requested = np.exp(self.offset).clip(ALPHA_LOWER, ALPHA_UPPER)
         mpc.set_multipliers(requested)
         self.pending = dict(time=data.time, obs=obs, raw=raw, target=np.exp(target),
@@ -173,10 +188,15 @@ class Tuner:
             self.pending = None
         return result
 
-    def record(self, data, ref, ev, mpc, wbc):
+    def record(self, data, ref, ev, mpc, wbc, *, plant=None, sites=None):
+        # Post-step diagnostics only. LiDAR control uses a separate terrain-free
+        # model; MuJoCo Jacobians must pair the recorded data with its own model.
+        if plant is None:
+            plant, sites = mpc.model, mpc.sites
+        velocity = _site_velocities(plant, data, sites, mpc.jac)
         self.steps.append((ref.base_rot.copy(), ev.tangent_speed.sum(), mpc.effective.copy(),
-                           mpc.forces.copy(), wbc.last_forces.copy(), foot_velocities(mpc, data),
-                           ref.feet-data.site_xpos[mpc.sites], wbc.limit-abs(data.ctrl)))
+                           mpc.forces.copy(), wbc.last_forces.copy(), velocity,
+                           ref.feet-data.site_xpos[sites], wbc.limit-abs(data.ctrl)))
 
     def finish(self, out, summary, fast, mpc):
         fields = {k: np.asarray([d[k] for d in self.decisions])
@@ -186,7 +206,7 @@ class Tuner:
         fields.update(zip(keys, map(np.asarray, zip(*self.steps))))
         np.savez_compressed(out/'tuning.npz', **fields, update_s=mpc.updates,
                             qp_residuals=mpc.residuals)
-        accepted = bool(acceptance(summary)) if fast else None
+        accepted = bool('mid_speed_mps' in summary and acceptance(summary)) if fast else None
         active = bool(self.decisions and self.steps and not self.disabled)
         summary.update(accepted=accepted, policy_active=active, policy_source=self.source,
                        policy_disabled=self.disabled, policy_disabled_at_s=self.disabled_at,

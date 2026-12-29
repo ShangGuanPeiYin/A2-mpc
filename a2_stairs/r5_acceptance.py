@@ -30,7 +30,7 @@ def contact_record(m):
                 per_foot_loss_s=(missed.sum(axis=0)*DT).tolist())
 
 
-def assess(task, row, m):
+def assess(task, row, m, *, require_cruise=True):
     """Return a copy for scoring and progression. The simulator's summary stays intact."""
     if task not in ('walk', 'turn', 'arc', 'up', 'down'):
         raise ValueError('unknown task')
@@ -69,7 +69,7 @@ def assess(task, row, m):
             record['warnings'].append('joint_speed_limit')
         # Keep all V3 tracking, clearance, saturation and torque checks.
         if row['success']:
-            if row['step_count'] == 20:
+            if row['step_count'] == 20 and require_cruise:
                 stable = acceptance(dict(row, unplanned_loss_s=0.))
             else:
                 # Short flights may end before the 1–3 m speed window.

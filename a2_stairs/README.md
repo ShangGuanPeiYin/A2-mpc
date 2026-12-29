@@ -20,7 +20,24 @@ python -m a2_stairs.auto_run --steps 20 --seed 2026
 
 平地 Python 接口 `flat.simulate(commands)` 按半步接收机身坐标系的 `[vx, vy, wz]`，速度单位为 m/s 和 rad/s。[自动下楼](AUTO_DOWN.md) 包含接近楼梯、转身、倒退下行和恢复平地行走。[V3](V3.md) 与 [V4](V4.md) 使用各自的上楼规划器。
 
-原有五维 RL 调参接口仍面向 V3 场景反馈上楼。比较同一场景下的基础控制器和策略时，两次运行都用 `--controller v3 --terrain scene --target-speed .30`，仅策略组增加 `--policy <检查点路径>`。平地、转向、LiDAR 和倒退下楼沿用源分支控制器，不直接加载 r4 上楼策略。
+原有 r4 五维 RL 调参接口面向 V3 场景反馈上楼。比较同一场景下的基础控制器和策略时，两次运行都用 `--controller v3 --terrain scene --target-speed .30`，仅策略组增加 `--policy <r4 检查点路径>`。V4 雷达上楼可加载共享 R5 策略，使用下述独立仿真入口。
+
+## V4 自适应雷达上楼与冻结策略
+
+用相同的 20 级楼梯、LiDAR、延迟和控制参数比较原控制器 B0 与五维策略。将 `ck` 指向 R5-B 的冻结 `policy.pt` 文件。省略 `--policy` 时直接使用原控制器。
+
+```bash
+ck=logs/r5_continue/20261229T022848Z_B9HCBB/train/check-000030/policy.pt
+opts=(--controller v4 --terrain lidar --steps 20 --target-speed .30 --delay-profile stress --control-guard --sparse-cost)
+python -m a2_stairs.run "${opts[@]}"
+python -m a2_stairs.run "${opts[@]}" --policy "$ck"
+python -m scripts.eval_v4_guard --checkpoint "$ck" --workers 2 --sparse-cost
+```
+
+- **观测与动作。** 共享 Actor 使用 `up` 任务编码，输入来自延迟反馈和指令预测。地图来自模拟 LiDAR。训练场景的真实摩擦系数不进入策略。V4 与 V3 的状态代价倍率均为 0.5–2。V4 的力和力增量代价目标取 `exp(log(2) × clip(0.16 × raw, 0, 1))`，保留原有平滑、变化限幅和历史倍率编码。`--v4-force-max 400` 可在仿真中复现 V3 的宽范围映射，有导致 WBC 无解的风险。
+- **低摩擦。** 在两组命令中同时添加 `--plant-friction .35 --control-mu .25` 可固定一组低摩擦参数。后者是 MPC 与 WBC 共用的先验预算，默认 0.32。配对脚本交叉测试两种真实摩擦与两种固定预算，在 `logs/v4_guard/` 下分次保存配置、结果与差值。
+- **保护与计时。** `--control-guard` 根据延迟测量请求站停，在计算 WBC 前检查力计划年龄、支撑相位和摩擦预算。`--sparse-cost` 仅改变 PreviewMPC 代价矩阵的存储和更新方式。两项均为显式开关。策略异常、超时或调参求解故障时停用调参并恢复原代价。WBC 无解时终止仿真。查看 `summary.json` 的 `control_guard.wall` 区分控制周期、MPC、WBC 和 Actor 实际耗时。仿真时间上的计划有效性不能证明实机满足时限。
+- **判定。** 启用保护或加载 V4 策略后，`policy_pass` 结合关节限速、接触及控制检查判定，`v4_assessment` 记录原因，`legacy_pass` 保留原策略判定。冻结评估可调用 `eval_tuning.run_v4_episode(policy, source, folder, scenario=...)`，用 `policy=None` 运行 B0。它使用 4 ms 电机指令延迟与 2 ms 反馈延迟的 `stress` 配置，`scenario` 接收附加命令行参数。
 
 ## R5 五类运动共享调参
 
@@ -34,7 +51,7 @@ python -m a2_stairs.auto_run --steps 20 --seed 2026
 | up | run | V3 场景反馈，20 级，标称、低摩擦、地图误差与组合 |
 | down | down_run、auto_run | 倒退下行 3、6、10、20 级，最高档混入自动转身和恢复行走 |
 
-策略输入保留原 158 维，追加机身坐标系目标平面速度、目标偏航角速度、偏航角速度误差、任务与 MPC 类型编码、预测时域四足支撑占比，共 173 维。平地与倒退下楼的状态代价倍率为 0.8–1.25，力及力变化倍率为 1–2，上楼保留 r4 映射。原始高斯动作标准差均为 0.25。动作先平滑限幅，再提交给原求解器。零动作从重置状态保持原始代价。自动路线切换 MPC 时清除参数偏移和观测历史，保留 10 Hz 决策时钟。运行 `python -m a2_stairs.r5_sensitivity` 可复测四个新增任务的短程倍率探针。
+策略输入保留原 158 维，追加机身坐标系目标平面速度、目标偏航角速度、偏航角速度误差、任务与 MPC 类型编码、预测时域四足支撑占比，共 173 维。平地与倒退下楼的状态代价倍率为 0.8–1.25，力及力变化倍率为 1–2。V3 上楼训练保留 r4 的 0.5–2 和 1–400 倍映射。原始高斯动作标准差均为 0.25。动作先平滑限幅，再提交给原求解器。零动作从重置状态保持原始代价。自动路线切换 MPC 时清除参数偏移和观测历史，保留 10 Hz 决策时钟。运行 `python -m a2_stairs.r5_sensitivity` 可复测四个新增任务的短程倍率探针。
 
 训练每次按累计目标每任务 220 个策略步补差，每类至少采一个完整回合。长回合可能超过配额。按任务标准化优势，以各任务回报均方根缩放价值误差，五类等权汇总。每 5 次更新进行确定性复测，独立调整各路线难度。初级通过不表示全课程通过。上楼 μ=0.35、标高 ±2 cm 属于单列边界探针，限制训练频次，完整复测仍包含原有 11 个场景。平地不套用楼梯零失载门槛。原始奖励包含参考速度投影、偏航跟踪、姿态、路径偏差、接触失载、冲击、滑移、功耗和终局项。
 
@@ -45,7 +62,7 @@ python -m a2_stairs.train_r5 --resume "$ck" --steps-per-task 220 --updates 5 --w
 python -m a2_stairs.train_r5 --resume "$ck" --audit --updates 1 --wall-seconds 1800
 ```
 
-`--audit` 只进行冻结评估，不推进课程。R5 策略用 `a2_stairs.r5_ppo.load_policy` 加载，平地和下楼经 `motion_env.run_motion`，上楼经 `eval_tuning.run_episode(..., task='up')`。旧版 `--policy` 仍加载 r4。R5 暂未覆盖 V4 雷达上楼或正向下楼。
+`--audit` 只进行冻结评估，不推进课程。常规 `--resume` 续训还会校验训练源码与配置，跨版本检查点可先做冻结评估，不能绕过恢复校验。R5 策略用 `a2_stairs.r5_ppo.load_policy` 加载，平地和倒退下楼经 `motion_env.run_motion`，V3 上楼训练与课程评估经 `eval_tuning.run_episode(..., task='up')`。V4 入口单独使用冻结策略，不改变共享训练课程。
 
 ### 从 R5-B 第 20 次更新续训
 
