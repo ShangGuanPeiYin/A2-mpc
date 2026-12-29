@@ -84,3 +84,75 @@ class TrainerTest(unittest.TestCase):
             self.assertTrue(read_checkpoint(trainer.latest)['metadata']['pending'])
             self.assertTrue(trainer.pending)
             self.assertFalse(any(trainer.courses.levels.values()))
+
+    def test_migrated_quota_ignores_old_steps(self):
+        from .train_r5 import continuation_quota
+        base = dict(zip(TASKS, [4407,4428,4431,4550,5616]))
+        self.assertEqual(continuation_quota(base, base, 500, 20),
+                         dict(walk=375, turn=250, arc=375, up=1000, down=500))
+        self.assertEqual(continuation_quota(dict(base, down=6133), base, 500, 21)['down'], 483)
+
+    def test_migration_full_state_resume_and_frozen_gates(self):
+        from argparse import Namespace
+        from . import train_r5 as tr
+        from .r5_ppo import read_checkpoint
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            source = root/'latest.pt'
+            frozen = root/'check-000020'/'policy.pt'
+            frozen.parent.mkdir()
+            course = Courses()
+            course.levels = {t: (0 if t == 'up' else 3) for t in TASKS}
+            course.mastered = ['walk', 'turn', 'arc', 'down']
+            course.steps = dict.fromkeys(TASKS, 4000)
+            course.counts = dict.fromkeys(TASKS, 30)
+            metadata = dict(updates=20, init='R5-B', contract=dict(seed=0),
+                            courses=asdict(course), pending=False)
+            agent = tr.PPO()
+            sum(p.sum() for p in agent.params).backward()
+            agent.optim.step()
+            agent.save(source, metadata)
+            agent.save(frozen, dict(metadata,pending=True))
+            args = Namespace(out=root/'migration', init_r4=None, resume=None, seed=0,
+                             eval_every=5, steps_per_task=500, disk_mb=16384, audit=False,
+                             migrate_r5b=source, loss_mode='linear')
+            args.out.mkdir()
+            with self.assertRaisesRegex(ValueError, 'archived R5-B'):
+                tr.Training(args).initialize()
+            with patch.object(tr, 'B20_LATEST', tr.digest(source)), patch.object(
+                    tr, 'B20_FROZEN', tr.digest(frozen)):
+                a = tr.Training(args)
+                a.initialize()
+                x, y = map(read_checkpoint, (source, a.latest))
+                for model in ('actor', 'critic'):
+                    for name, value in x[model].items():
+                        self.assertTrue(torch.equal(value,y[model][name]))
+                self.assertTrue(torch.equal(x['rng'], y['rng']))
+                for idx, params in x['optimizer']['state'].items():
+                    for name,value in params.items():
+                        self.assertTrue(torch.equal(value, y['optimizer']['state'][idx][name]))
+                self.assertEqual(a.stage_steps(), dict.fromkeys(TASKS, 0))
+                a.updates, a.pending = 25, True
+                a.save()
+                args.resume, args.migrate_r5b = a.latest, None
+                args.out = root/'resume'
+                args.out.mkdir()
+                b = tr.Training(args)
+                b.initialize()
+                self.assertTrue(b.pending)
+                self.assertEqual(asdict(a.courses), asdict(b.courses))
+                self.assertEqual(a.origin, b.origin)
+                self.assertEqual(a.courses.suite(), b.courses.suite())
+                pool = Mock()
+                pool.map.side_effect = lambda fn,jobs,**kw: [
+                    (dict(task=j.task, options=j.options, passed=True, critical=False,
+                          fallbacks=0, steps=1), None) for j in jobs]
+                with patch.object(b, 'status'), patch.object(b, 'reserve'):
+                    b.evaluate(pool)
+                self.assertFalse(b.pending)
+                self.assertNotEqual(asdict(a.courses), asdict(b.courses))
+                self.assertTrue(all(j.loss_mode == 'linear' and j.seed is None
+                                    for j in pool.map.call_args.args[1]))
+                args.steps_per_task = 300
+                with self.assertRaisesRegex(ValueError,'contract mismatch'):
+                    tr.Training(args).initialize()

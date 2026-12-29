@@ -9,7 +9,9 @@ NAMES = ('velocity', 'attitude', 'height', 'slip', 'power', 'yaw_rate', 'positio
          'loss', 'impact', 'progress', 'action', 'smoothness', 'terminal')
 
 
-def score(task, m, t, row):
+def score(task, m, t, row, *, loss_mode='linear'):
+    if loss_mode not in ('linear', 'graded'):
+        raise ValueError('unknown loss penalty')
     raw = measurements(m, t)
     n = len(raw)
     alpha = t['alpha']
@@ -38,7 +40,16 @@ def score(task, m, t, row):
     progress = np.clip(projected, -length, length)
     if task in ('turn', 'arc'):
         progress += .5*np.clip(wz*np.sign(yaw_ref), -abs(yaw_ref), abs(yaw_ref))
-    physics = np.column_stack((DT*costs, DT*yaw, DT*track, -DT*100.*lost, impact, DT*progress))
+    loss = -DT*100.*lost
+    if loss_mode == 'graded' and task == 'up':
+        # Causal penalty per second: ramp 25→100 over 30 ms, then 200.
+        from .r5_acceptance import CONTINUOUS_LIMIT, LOSS_LIMIT
+        ticks = np.arange(1, n+1)
+        duration = (ticks - np.maximum.accumulate(np.where(lost, 0, ticks)))*DT
+        excessive = (duration > CONTINUOUS_LIMIT) | (lost.cumsum()*DT > LOSS_LIMIT)
+        rate = np.where(excessive, 200., 25.+75.*duration/CONTINUOUS_LIMIT)
+        loss = -DT*lost*np.where((force >= 1.).sum(axis=1) < 2, 400., rate)
+    physics = np.column_stack((DT*costs, DT*yaw, DT*track, loss, impact, DT*progress))
     log_gain = np.log(alpha)/np.log([2.,2.,2.,400.,400.])
     terminal = np.zeros(len(alpha))
     terminal[-1] = (5. if row['policy_pass'] else 1. if row['success'] else -15.)

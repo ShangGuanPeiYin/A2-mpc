@@ -21,10 +21,31 @@ import torch
 
 from .eval_tuning import CASES, digest, run_episode
 from .outputs import new_run
-from .r5_ppo import HYPER, PPO, VERSION, load_policy
+from .r5_ppo import HYPER, PPO, VERSION, load_policy, read_checkpoint
 from .r5_reward import score
 from .r5_tasks import Courses, TASKS, ascent, exam
 from .train_tuning import R4_SHA256, StopBudget, log, snapshot, wall_limit, write_json
+
+
+# The frozen u20 policy precedes the course decision. The matching latest.pt
+# also contains that decision and is the only allowed v1 migration source.
+B20_LATEST = 'abf0c6a14bb936f2929d5205da67d600b1c1d1137caf9cc06ce308160b330c4f'
+B20_FROZEN = '39e2fe83ca1c52f1db97006980ac46564da4abd1f979c23358ea07488dccd4d4'
+SHARES = dict(walk=15, turn=10, arc=15, up=40, down=20)
+
+
+def migrate(agent, path, seed):
+    frozen = path.parent/'check-000020'/'policy.pt'
+    if digest(path) != B20_LATEST or digest(frozen) != B20_FROZEN:
+        raise ValueError('expected archived R5-B u20 latest.pt and frozen policy.pt')
+    meta = agent.restore(path)
+    if (meta['updates'] != 20 or meta['init'] != 'R5-B' or meta['pending']
+            or meta['contract']['seed'] != seed):
+        raise ValueError('incompatible R5-B source or seed')
+    expected = read_checkpoint(frozen)['actor']
+    if any(not torch.equal(v, expected[k]) for k, v in agent.actor.state_dict().items()):
+        raise ValueError('R5-B actor differs from evaluated u20 policy')
+    return meta
 
 
 @dataclass(frozen=True)
@@ -35,6 +56,7 @@ class Job:
     checkpoint: Path
     sha: str
     seed: int | None
+    loss_mode: str | None = None
 
 
 def simulate_job(job):
@@ -64,7 +86,10 @@ def simulate_job(job):
     if row['runtime_error'] or not row['policy_active'] or 'nonfinite' in row['reason']:
         raise RuntimeError(f'{job.out}: invalid rollout: {row.get("policy_disable_reason") or row["reason"]}')
     with np.load(job.out/'motion.npz') as m, np.load(job.out/'tuning.npz') as t:
-        result = score(job.task, m, t, row)
+        if job.loss_mode:
+            from .r5_acceptance import assess
+            row = assess(job.task, row, m)
+        result = score(job.task, m, t, row, loss_mode=job.loss_mode or 'linear')
         obs, actions, rewards = t['obs'], t['raw'], result['rewards']
         if (len(obs) != row['policy_decisions'] or len(obs) != len(rewards)
                 or not np.all(obs[:, 162+TASKS.index(job.task)] == 1)):
@@ -75,6 +100,9 @@ def simulate_job(job):
                     passed=row['policy_pass'], reason=row['reason'], fallbacks=row['mpc_fallbacks'],
                     reward=float(rewards.sum()), terms=dict(zip(result['names'].tolist(),
                     result['terms'].sum(0).tolist())), gains=t['alpha'].mean(0).tolist())
+        if job.loss_mode:
+            info.update(legacy_pass=row['legacy_pass'], assessment=row['assessment'],
+                        critical=row['assessment']['critical'])
     write_json(job.out/'episode.json', info)
     return info, (obs, actions, rewards) if job.seed is not None else None
 
@@ -83,6 +111,12 @@ def allocation(steps, target, updates):
     """Compensate previous whole-episode overshoot, keeping all five tasks in each batch."""
     goal = target*(updates+1)
     return {task: max(1, goal - n) for task, n in steps.items()}
+
+
+def continuation_quota(steps, origin, target, updates):
+    """Only charge post-migration steps against the new target shares."""
+    total = len(TASKS)*target*(updates-20+1)
+    return {t: max(1, round(total*SHARES[t]/100) - (steps[t]-origin[t])) for t in TASKS}
 
 
 def suite(courses, audit=False):
@@ -118,18 +152,25 @@ class Training:
                              source={p.name: digest(p) for p in Path(__file__).parent.glob('*.py')
                                      if not p.name.startswith('test_')})
         self.init = None
+        self.loss_mode = None
+        self.origin = None
 
     def status(self, reason):
         data = dict(reason=reason, updates=self.updates, policy_steps=self.used,
                     elapsed_s=time.monotonic()-self.start, pending_eval=self.pending,
                     init=self.init, **asdict(self.courses))
+        if self.loss_mode and self.origin is not None:
+            data.update(continuation_steps=self.stage_steps(), loss_mode=self.loss_mode)
         write_json(self.out/'status.json', data)
         print(json.dumps(data), flush=True)
+
+    def stage_steps(self):
+        return {t: self.courses.steps[t]-self.origin[t] for t in TASKS}
 
     def save(self):
         self.agent.save(self.latest, dict(contract=self.contract, courses=asdict(self.courses),
                         updates=self.updates, pending=self.pending,
-                        init=self.init))
+                        init=self.init, origin=self.origin))
 
     def initialize(self):
         args = self.args
@@ -139,12 +180,26 @@ class Training:
             raise ValueError('expected validated r4 check-000040/passed.pt')
         self.agent = PPO(init_r4=args.init_r4)
         self.init = 'R5-B' if args.init_r4 else 'R5-A'
-        if args.resume:
-            meta = self.agent.restore(args.resume)
-            if not args.audit and meta['contract'] != self.contract:
+        migration = vars(args).get('migrate_r5b')
+        if args.resume or migration:
+            meta = (migrate(self.agent, migration, args.seed) if migration
+                    else self.agent.restore(args.resume))
+            previous = meta['contract']
+            if migration or previous.get('curriculum') == 2:
+                from .r5_curriculum import Curriculum
+                self.loss_mode = args.loss_mode if migration else previous['loss_mode']
+                self.contract.update(curriculum=2, loss_mode=self.loss_mode, shares=SHARES,
+                                     migration_sha256=B20_LATEST, frozen_sha256=B20_FROZEN)
+                if migration:
+                    self.origin = meta['courses']['steps'].copy()
+                    self.courses = Curriculum.from_legacy(meta['courses'])
+                else:
+                    self.origin = meta['origin']
+                    self.courses = Curriculum(**meta['courses'])
+            else:
+                self.courses = Courses(**meta['courses'])
+            if not migration and not args.audit and previous != self.contract:
                 raise ValueError('resume contract mismatch')
-            self.contract = meta['contract']
-            self.courses = Courses(**meta['courses'])
             self.updates, self.pending, self.init = meta['updates'], meta['pending'], meta['init']
         if args.audit and args.resume:
             snapshot(args.resume, self.latest)
@@ -155,7 +210,11 @@ class Training:
     def collect(self, pool):
         # The nominal 20-step ascent is ~228 decisions. Estimate initial
         # episode counts from each task's horizon, then top up actual deficits.
-        needed = allocation(self.courses.steps, self.args.steps_per_task, self.updates)
+        if self.loss_mode:
+            needed = continuation_quota(self.courses.steps, self.origin, self.args.steps_per_task,
+                                        self.updates)
+        else:
+            needed = allocation(self.courses.steps, self.args.steps_per_task, self.updates)
         obtained = Counter()
         episodes = []
         sha = digest(self.latest)
@@ -168,11 +227,16 @@ class Training:
                 if left <= 0:
                     continue
                 count = 1 if obtained[task] else max(1, round(left/planned[task]))
+                if self.loss_mode and task == 'up' and not obtained[task]:
+                    # A full flight rarely exceeds 228 decisions. Start enough
+                    # flights in parallel to avoid serial 20-step top-ups.
+                    count = (left + planned[task] - 1)//planned[task]
                 for _ in range(count):
                     opts = self.courses.draw(task, self.args.seed)
                     path = self.out/f'{task}-{self.courses.counts[task]:06d}'
                     noise = random.Random(f'noise:{self.args.seed}:{task}:{self.courses.counts[task]}')
-                    jobs.append(Job(task, opts, path, self.latest, sha, noise.getrandbits(63)))
+                    jobs.append(Job(task, opts, path, self.latest, sha, noise.getrandbits(63),
+                                    self.loss_mode))
             self.reserve(len(jobs))
             for job, (info, arrays) in zip(jobs, pool.map(simulate_job, jobs, chunksize=1)):
                 batch = self.agent.rollout(*arrays)
@@ -201,8 +265,9 @@ class Training:
         frozen = folder/'policy.pt'
         snapshot(self.latest, frozen)
         sha = digest(frozen)
-        jobs = [Job(t, opts, folder/f'{i:02d}-{t}', frozen, sha, None)
-                for i, (t, opts) in enumerate(suite(self.courses, audit))]
+        cases = self.courses.suite() if self.loss_mode and not audit else suite(self.courses, audit)
+        jobs = [Job(t, opts, folder/f'{i:02d}-{t}', frozen, sha, None, self.loss_mode)
+                for i, (t, opts) in enumerate(cases)]
         self.reserve(len(jobs))
         self.status('evaluating')
         rows = [result[0] for result in pool.map(simulate_job, jobs, chunksize=1)]
@@ -210,10 +275,11 @@ class Training:
         passed = {t: all(r['passed'] and r['fallbacks'] == 0 for r in rows if r['task']==t)
                   for t in TASKS}
         before = self.courses.levels.copy()
+        decision = None
         if not audit:
-            self.courses.observe(passed)
+            decision = self.courses.observe(rows if self.loss_mode else passed)
         report = dict(update=self.updates, audit=audit, sha256=sha, before=before,
-                      after=self.courses.levels, passed=passed, cases=rows)
+                      after=self.courses.levels, passed=passed, decision=decision, cases=rows)
         write_json(folder/'validation.json', report)
         log(self.out/'evaluations.jsonl', report)
         if not audit:
@@ -222,6 +288,9 @@ class Training:
 
     def run(self):
         self.initialize()
+        config = self.out/'config.json'
+        if config.exists():
+            write_json(config, dict(json.loads(config.read_text()), contract=self.contract))
         self.status('initialized')
         with multiprocessing.get_context('spawn').Pool(self.args.workers) as pool:
             if self.args.audit:
@@ -235,6 +304,11 @@ class Training:
                 stats = self.agent.update(episodes)
                 if not stats['actor_delta'] > 0 or min(stats['task_steps'].values()) < 1:
                     raise RuntimeError('missing task or no actor update')
+                if self.loss_mode:
+                    cumulative = self.stage_steps()
+                    stats.update(target_percent=SHARES, loss_weight='equal',
+                                 cumulative_percent={t: 100*n/sum(cumulative.values())
+                                                     for t,n in cumulative.items()})
                 self.updates += 1
                 self.pending = self.updates % self.args.eval_every == 0
                 self.save()
@@ -249,6 +323,8 @@ def main():
     source = p.add_mutually_exclusive_group()
     source.add_argument('--init-r4', type=Path)
     source.add_argument('--resume', type=Path)
+    source.add_argument('--migrate-r5b', type=Path, help='start v2 from archived R5-B u20 latest.pt')
+    p.add_argument('--loss-mode', choices=('linear', 'graded'), help='migration only, default linear')
     p.add_argument('--out', type=Path)
     p.add_argument('--audit', action='store_true', help='frozen evaluation only, includes all 11 uphill cases')
     p.add_argument('--workers', type=int, default=4)
@@ -261,13 +337,17 @@ def main():
     args = p.parse_args()
     if min(args.workers, args.updates, args.eval_every, args.steps_per_task, args.wall_seconds, args.disk_mb)<1:
         p.error('budgets and intervals must be positive')
+    if args.loss_mode and not args.migrate_r5b:
+        p.error('specify loss-mode only on migration. resume restores it from the checkpoint')
+    if args.migrate_r5b and not args.loss_mode:
+        args.loss_mode = 'linear'
     if args.out:
         args.out.mkdir(parents=True)
     else:
         args.out = new_run('r5')
     trainer = Training(args)
     directory = Path(__file__).resolve().parent
-    parent = args.resume or args.init_r4
+    parent = args.resume or args.init_r4 or args.migrate_r5b
     write_json(args.out/'config.json', dict(contract=trainer.contract, command=sys.argv,
                revision=subprocess.check_output(['git','rev-parse','HEAD'], cwd=directory,text=True).strip(),
                source={f.name:digest(f) for f in directory.glob('*.py')},

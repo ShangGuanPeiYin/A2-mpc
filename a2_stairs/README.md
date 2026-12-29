@@ -47,6 +47,24 @@ python -m a2_stairs.train_r5 --resume "$ck" --audit --updates 1 --wall-seconds 1
 
 `--audit` 只进行冻结评估，不推进课程。R5 策略用 `a2_stairs.r5_ppo.load_policy` 加载，平地和下楼经 `motion_env.run_motion`，上楼经 `eval_tuning.run_episode(..., task='up')`。旧版 `--policy` 仍加载 r4。R5 暂未覆盖 V4 雷达上楼或正向下楼。
 
+### 从 R5-B 第 20 次更新续训
+
+在工作树根目录执行 `bash scripts/train_r5_continue.sh`。脚本只启动 B 组，日志写入 `logs/r5_continue/<UTC 时间>_<唯一后缀>/`，检查退出码、磁盘占用和 `train/status.json`。首次迁移使用 `--migrate-r5b logs/r5_pair/20261228T082804Z_oYCkEk/B/train/latest.pt`，同时校验该文件及同目录下 `check-000020/policy.pt` 的固定 SHA-256，并逐张量比对冻结 Actor。恢复 Actor、Critic、Adam、随机数状态、各任务回合数与累计步数。新课程从第 21 次更新采样，原标称上楼已完成 20 级，技能从 L3 复测。旧上楼的扰动等级与新技能等级含义不同，扰动从独立路线的首级开始。
+
+可选 `bash scripts/train_r5_continue.sh --with-audit`。只有训练达到第 40 次更新、完成冻结复测并通过策略一致性校验，才依次运行独立审计（6 进程、1200 秒、4 GiB）和 B0/B1/R5-B 对照（单进程、3600 秒）。根目录 `exit_code` 仅对应训练，`audit/` 和 `compare/` 各自保留命令、输出和退出码。`compare/output_dir` 记录对照数据路径，须确认对应 `status.json` 的 `complete` 为真才能将报告当作完整结果。
+
+使用种子 0、6 个低优先级 CPU 进程、最多增加 20 次更新，时间预算 2 小时，训练目录预算 16 GiB。`--steps-per-task 500` 表示每轮目标共 2500 个训练步，按行走、原地转向、行进转向、上楼、倒退下楼分别分配 15%、10%、15%、40%、20%。各任务至少一个完整回合，下一轮按迁移后的累计差额补偿。查看 `updates.jsonl` 的 `task_steps` 和 `cumulative_percent` 获取实际采样量。PPO 仍按任务等权计算损失。
+
+上楼沿用 V3 的非失载约束，单足计划外失载累计不超过运动时间的 0.2% 且不超过 50 ms，连续不超过 30 ms，不允许少于两足支撑或同时多足计划外失载。记录关节速度告警。仿真判据不能替代实机验证。`summary.json` 保持原定义，`episode.json` 分别记录 `legacy_pass`、`passed` 与 `assessment`。默认沿用线性过程惩罚，终局奖励按新标准判定。仅在独立迁移实验中用 `--loss-mode graded` 比较分段过程惩罚。
+
+每 5 次更新冻结评估各任务标称回归及轮换路线。摩擦覆盖五类运动，感知误差和组合扰动只用于已支持感知注入的上楼。每条被测路线有 10 个不同实例，连续两次通过至少 9 例且标称通过、无严重异常可晋级，连续两次不足 5 例触发降级。查看 `validation.json` 的 `decision` 确认每条路线的实际晋降，`passed` 只汇总各任务是否全例通过。单独 `--audit` 包括 11 个上楼场景并保留待评估状态。
+
+续训检查点使用 `--resume`，保持种子、代码、采样预算和评估间隔一致。下面从第 35 次更新继续 5 次，`ck` 指向新版 `train/latest.pt`。待评估检查点会先执行原定的冻结评估。
+
+```bash
+.venv-a2/bin/python -m a2_stairs.train_r5 --resume "$ck" --seed 0 --workers 6 --steps-per-task 500 --eval-every 5 --updates 5 --wall-seconds 1800 --disk-mb 16384
+```
+
 ## 运行
 
 在仓库根目录使用 Python 3.11。A2 无界面入口使用 MuJoCo、Pinocchio、OSQP 和 quadprog，可独立于 MORS 的 ROS 2 工作区运行。视频编码需要系统的 ffmpeg 和可用的 MuJoCo 渲染后端。
