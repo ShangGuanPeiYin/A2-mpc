@@ -80,21 +80,28 @@ footer{margin-top:16px;padding:16px 22px}#note{margin:8px 0 0}
 'use strict'
 const $=id=>document.getElementById(id), tabs=[...document.querySelectorAll('nav button')]
 const opts=[
- {title:'左后小腿 · 摆动期',field:'候选摆动时长倍率',limits:[100,160,1,140],modes:['逆解检查与步时重分配','保留原步时'],faults:['普通台阶','越棱净空不足','已进入摆动期'],unit:'关节速度绝对值 · rad/s',x:'相位',key:50,desc:'按摆动相位对齐两条曲线。示意速度按时长反比缩放，实际轨迹需逐关节复核。'},
+ {title:'左后小腿 · 摆动期',field:'摆动时长倍率',limits:[100,160,1,140],modes:['逆解检查与步时重分配','保留原步时'],faults:['普通台阶','越棱净空不足','已进入摆动期'],unit:'关节速度绝对值 · rad/s',x:'相位',key:50,desc:'参考线为关节限速 14.667 rad/s 的 90%。示意速度按时长反比缩放，实际轨迹需逐关节复核。'},
  {title:'右前足 · 双足支撑',field:'控制摩擦预算',limits:[20,32,1,25],modes:['同步配置 MPC 与 WBC','原预算 0.32'],faults:['满载支撑微分离','新支撑足未踩实','支撑恢复超时','持续支撑稳定'],unit:'右前足法向力 · N',x:'相对时间',key:50,desc:'单次 2 ms 微分离示意。预算只调整约束，不承诺接触恢复，两条曲线按相同传感器输入回放。'},
  {title:'MPC → WBC · 指令交接',field:'候选方案允许的消息年龄',limits:[4,20,1,16],modes:['同时检查时间与相位','只检查时间（对照）'],faults:['求解延迟','支撑相位已改变','消息时间戳缺失','连续多次超时','正常更新'],unit:'力计划年龄 · ms',x:'相对时间',key:60,desc:'可模拟丢失一帧力计划。两条曲线展示相同的消息年龄，判定由时间戳和相位共同决定。'}
 ]
 let page=0,frame=0,clock=0
 const values=opts.map(o=>({v:o.limits[3],m:0,f:0,t:o.key}))
+const speedLimit=14.667
+function effective(i){
+ const {v,m,f}=values[i]
+ if(i===0 && (m || f===2))return 100
+ if(i===1 && m)return 32
+ return v
+}
 function calc(i){
- const {v,m,f}=values[i],a=[],b=[]
+ const {m,f}=values[i],v=effective(i),a=[],b=[]
  let box,gate,top,fail,msg,path
  if(i===0){
-  const k=m||f===2?1:v/100,peak=18/k
-  gate=14.667;top=21
+  const k=v/100,peak=18/k
+  gate=speedLimit*.9;top=21
   for(let j=0;j<=100;j++){a.push(18*Math.sin(Math.PI*j/100)**2);b.push(a[j]/k)}
-  fail=peak>gate*.9||f!==0
-  box=[['参考峰值','18.00'],['候选峰值',peak.toFixed(2)],['限速占比',(100*peak/gate).toFixed(1)+'%']]
+  fail=peak>gate||f!==0
+  box=[['参考峰值','18.00'],['候选峰值',peak.toFixed(2)],['限速占比',(100*peak/speedLimit).toFixed(1)+'%']]
   msg=f===2?'已起摆，禁止在线拉伸当前步，使用已验证的恢复路径。':f===1?'净空不足，拒绝发布，返回规划层。':fail?'未留足 10% 速度裕量，重新分配步时。':'进入关节位置、净空与碰撞检查，随后由 WBC 复核。'
   path=['重建参考关节轨迹',k===1?'保留原参考':'仅重排未起摆步时',fail?'阻止发布新轨迹':'进入闭环复核']
  }else if(i===1){
@@ -103,7 +110,7 @@ function calc(i){
    if(f===0&&j===50||f===1&&j<50||f===2&&j>=30)z=0
    a.push(z);b.push(z)}
   fail=f!==3
-  box=[['环境 μ','0.35'],['控制 μ',m?'0.32':(v/100).toFixed(2)],['低载时长',a.filter(x=>x<1).length*2+' ms']]
+  box=[['环境 μ','0.35'],['控制 μ',(v/100).toFixed(2)],['低载时长',a.filter(x=>x<1).length*2+' ms']]
   msg=['双支撑时一足失载，记录严重事件并检查力跟踪与滑移。','延后旧足卸载，重新确认落足。','等待超过上限，退出当前步态并请求受控恢复。','支撑已确认，继续监测载荷和滑移。'][f]
   path=['本回合开始前统一摩擦约束','核对实际承重与加载阶段',f===2?'触发恢复':fail?'暂缓推进':'继续原计划']
  }else{
@@ -122,7 +129,9 @@ function calc(i){
 }
 function render(){
  const o=opts[page],s=values[page],r=calc(page),j=s.t
- $('seek').value=j;$('param').textContent=page===2?s.v+' ms':(s.v/100).toFixed(2)+(page===0?' ×':'')
+ const v=effective(page)
+ $('slider').value=v
+ $('seek').value=j;$('param').textContent=page===2?v+' ms':(v/100).toFixed(2)+(page===0?' ×':'')
  $('slider').disabled=Boolean(page<2&&s.m||page===0&&s.f===2)
  $('metrics').innerHTML=r.box.map(([k,v])=>'<div class="metric"><small>'+k+'</small><b>'+v+'</b></div>').join('')
  $('state').className='badge'+(r.fail?' alert':'');$('state').textContent=r.fail?'需干预':'进入复核'
@@ -143,7 +152,7 @@ function render(){
   g.fillStyle=col;g.beginPath();g.arc(X(j),Y(seq[j]),4,0,Math.PI*2);g.fill()
  }
  g.lineWidth=1;line(X(j),15,X(j),h-18,'#d1e1eb')
- g.fillStyle='#ffbf86';g.fillText('参考 '+r.gate,40,Y(r.gate)-7)
+ g.fillStyle='#ffbf86';g.fillText(page===0?'规划上限 '+r.gate.toFixed(2):'参考 '+r.gate,40,Y(r.gate)-7)
  g.textAlign='center';g.fillStyle='#c0d3df'
  for(let i=0;i<=100;i+=25)g.fillText(page?2*i:i+'%',X(i),h-4)
 }
@@ -174,7 +183,7 @@ $('play').onclick=()=>{
  frame=requestAnimationFrame(tick)
 }
 $('save').onclick=()=>{
- const config=opts.map((o,i)=>({scenario:o.title,mode:o.modes[values[i].m],condition:o.faults[values[i].f],parameter:o.field,value:i===2?values[i].v:values[i].v/100,frame:values[i].t,decision:calc(i).msg}))
+ const config=opts.map((o,i)=>({scenario:o.title,mode:o.modes[values[i].m],condition:o.faults[values[i].f],parameter:o.field,value:i===2?effective(i):effective(i)/100,frame:values[i].t,decision:calc(i).msg}))
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify({demoOnly:true,config},null,2)],{type:'application/json'}));a.download='a2-design-demo.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
 window.addEventListener('resize',render);openTab(0)
