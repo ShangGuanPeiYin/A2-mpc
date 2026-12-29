@@ -162,7 +162,7 @@ bash scripts/train_r5_v4.sh
 - **提前停止。** 每 5 次更新冻结策略。五类技能和八项扰动全部掌握最高等级且没有薄弱项时，用同一策略补测本轮未覆盖的路线。复核通过后结束更新。成功或达到更新上限时，另做 25 个边界场景的独立审计，结果仅用于诊断，不改变课程判定。
 - **异常补样。** 仅当雷达上楼训练中调参后的 MPC 因 OSQP 达到迭代上限而回退，且保护逻辑因缺失 MPC 时间戳拒绝该计划时，才在同一场景更换探索噪声补样。每次更新合计最多补样 3 次，评估不补样。被丢弃的轨迹不参与 PPO 更新，统计全部尝试须合并 `train/episodes.jsonl` 和 `train/discarded.jsonl`（如有）。
 - **查看结果。** 检查 `train.exit` 和 `train/status.json`。其中 `reason=success` 表示课程通过，`reason=max_updates` 表示用完更新预算。课程报告、补测和独立审计分别位于 `train/check-*/`、其 `confirmation/` 和 `audit/` 内的 `validation.json`。保留各轮检查点、指标、最近一次完整评估及有限的训练失败样本，较早评估会移除大型轨迹数组。
-- **中断恢复。** 在原运行的 `source/` 下核对 `sha256sum --quiet -c ../manifest.sha256`。沿用 `train.command` 的环境、种子、配额和评估间隔，将迁移参数替换为 `--resume <原运行目录>/train/latest.pt`，指定新的输出目录和剩余预算。恢复会沿用原累计上限。`train/passed.pt` 保存通过复核的冻结策略，其课程状态仍待评估，续训使用 `latest.pt`。
+- **中断恢复。** 确认原进程已退出，在原运行的 `source/` 下执行 `sha256sum --quiet -c ../manifest.sha256`。沿用 `../launcher.sh` 的环境变量和 `../train.command` 的种子、配额与评估间隔，将迁移参数替换为 `--resume <原运行目录>/train/latest.pt`，指定新的输出目录和剩余预算。恢复会沿用原累计上限。`train/passed.pt` 保存通过复核的冻结策略，其课程状态仍待评估，续训使用 `latest.pt`。
 
 ## 运行
 
