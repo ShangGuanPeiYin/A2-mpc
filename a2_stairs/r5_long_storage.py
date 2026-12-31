@@ -31,7 +31,7 @@ def _compact(folder):
         return
     for i, row in enumerate(json.loads(report.read_text())['cases']):
         task = row['task']
-        if task not in TASKS:
+        if task not in TASKS or row.get('policy_deadline_exceeded'):
             continue
         case = folder/f'{i:02d}-{task}'
         if case.is_symlink() or not case.is_dir():

@@ -1,5 +1,6 @@
 """CPU PPO with one shared MPC tuning policy and task-specific value estimates."""
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -203,14 +204,33 @@ def read_checkpoint(path):
     return state
 
 
-def load_policy(path):
+def load_policy(path, *, sample=False):
+    """Create a worker-local policy. Only training draws exploration noise."""
     with torch.random.fork_rng(devices=[]):
         actor = Actor()
     actor.load_state_dict(read_checkpoint(path)['actor'])
     actor.eval()
 
+    # Time the same stages in training and evaluation without touching the RNG.
+    stages = {}
+
     @torch.inference_mode()
     def infer(obs):
-        return actor(observations(obs)).numpy()
+        stages.clear()
+        start = time.perf_counter()
+        x = observations(obs)
+        ready = time.perf_counter()
+        stages['input_s'] = ready - start
+        mean = actor(x)
+        predicted = time.perf_counter()
+        stages['forward_s'] = predicted - ready
+        if sample:
+            action = Normal(mean, HYPER['std']).sample()
+            stages['sample_s'] = time.perf_counter() - predicted
+        else:
+            action = mean
+            stages['sample_s'] = 0.
+        return action.numpy()
 
+    infer.stages = stages
     return infer

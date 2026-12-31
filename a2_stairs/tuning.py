@@ -1,6 +1,13 @@
 """Optional MPC policy adapter. The model and sampling RNG belong to the caller."""
+import gc
 import json
+import os
 import time
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 import mujoco
 import numpy as np
@@ -15,6 +22,7 @@ OBS_DIM = 3*FRAME + 2
 TASKS = ('walk', 'turn', 'arc', 'up', 'down')
 R5_OBS_DIM = OBS_DIM + 15
 DECIMATION = 50
+R5_TIMEOUT_S = .2  # Callback wall time. The 10 Hz simulation clock stays unchanged.
 LOG_LIMIT = np.log(ALPHA_MAX)
 FORCE_LOG_LIMIT = np.log(FORCE_ALPHA_MAX)
 FORCE_RAW_SCALE = 0.16
@@ -76,13 +84,25 @@ def frame(data, ref, force, mpc):
         mpc.effective[:3], np.eye(3)[status], [1.]])
 
 
+def _counters():
+    """Process-wide GC counts and per-thread scheduling/VM counters on Linux."""
+    counts = {'gc_collections': sum(g['collections'] for g in gc.get_stats())}
+    if resource is not None and hasattr(resource, 'RUSAGE_THREAD'):
+        usage = resource.getrusage(resource.RUSAGE_THREAD)
+        counts.update(voluntary_switches=usage.ru_nvcsw, involuntary_switches=usage.ru_nivcsw,
+                      minor_faults=usage.ru_minflt, major_faults=usage.ru_majflt)
+    return counts
+
+
 class Tuner:
     """Generate proposals on the policy clock; commit them only after a valid solve."""
 
-    def __init__(self, policy, source='callable', timeout_s=.1, *, task=None):
+    def __init__(self, policy, source='callable', timeout_s=None, *, task=None):
         if task is not None and task not in TASKS:
             raise ValueError('invalid policy task')
         self.task = task
+        if timeout_s is None:
+            timeout_s = R5_TIMEOUT_S if task is not None else .1
         if not np.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError('invalid policy timeout')
         self.policy, self.source, self.timeout_s = policy, str(source), timeout_s
@@ -92,6 +112,10 @@ class Tuner:
         self.offset = np.zeros(ACTION_DIM)
         self.force_max = None
         self.inference_times = []
+        self.attempts = []
+        self.policy_failure = None
+        self.failed_call = {}
+        self.deadline_exceeded = False
         self.history = None
         self.disabled = False
         self.reason = self.disabled_at = self.summary = None
@@ -149,15 +173,45 @@ class Tuner:
 
     def _propose(self, data, ref, force, mpc):
         obs = self.observe(data, ref, force, mpc)
+        timed = self.task is not None
+        if timed:
+            before = _counters()
+            started_ns = time.time_ns()
+            cpu = time.thread_time()
+        raw = None
         start = time.perf_counter()
         try:
             raw = np.asarray(self.policy(obs.copy()), dtype=float).copy()
         finally:
             elapsed = time.perf_counter() - start
             self.inference_times.append(elapsed)
+            if timed:
+                cpu = time.thread_time() - cpu
+                after = _counters()
+                attempt = dict(sim_time_s=float(data.time), started_ns=started_ns,
+                               wall_s=elapsed, thread_cpu_s=cpu,
+                               **{k: after[k]-v for k, v in before.items()})
+                stages = getattr(self.policy, 'stages', None)
+                if isinstance(stages, dict):
+                    keys = ('input_s', 'forward_s', 'sample_s')
+                    for key in keys:
+                        if key in stages:
+                            attempt[key] = float(stages[key])
+                    if all(key in attempt for key in keys):
+                        # Includes input/output copies, conversion and wrapper overhead.
+                        attempt['wrapper_s'] = elapsed - sum(attempt[k] for k in keys)
+                self.attempts.append(attempt)
+                if raw is None or elapsed > self.timeout_s or raw.shape != (ACTION_DIM,) or not np.isfinite(raw).all():
+                    self.failed_call['failed_obs'] = obs
+                    if raw is not None:
+                        self.failed_call['failed_raw'] = raw
+        # An invalid output or callback exception must not become retryable
+        # simply because it also exceeded the elapsed-time limit.
+        target, offset = filtered_action(self.offset, raw, self.task, self.force_max)
         if elapsed > self.timeout_s:
+            self.deadline_exceeded = True
             raise TimeoutError(f'policy exceeded {self.timeout_s:g} seconds')
-        target, self.offset = filtered_action(self.offset, raw, self.task, self.force_max)
+        self.offset = offset
         requested = np.exp(self.offset).clip(ALPHA_LOWER, ALPHA_UPPER)
         mpc.set_multipliers(requested)
         self.pending = dict(time=data.time, obs=obs, raw=raw, target=np.exp(target),
@@ -175,6 +229,9 @@ class Tuner:
                 self._propose(data, ref, force, mpc)
             except Exception as exc:
                 # Policy callbacks are external. Preserve the fault and isolate the episode.
+                if self.task is not None and len(self.attempts) > len(self.decisions):
+                    self.policy_failure = dict(self.attempts[-1], pid=os.getpid(), task=self.task,
+                                               call=len(self.attempts))
                 self.disable(mpc, data.time, f'{type(exc).__name__}: {exc}')
         solves = len(mpc.times)
         try:
@@ -204,6 +261,15 @@ class Tuner:
         keys = ('base_rot', 'slip_speed', 'effective', 'mpc_force', 'wbc_force',
                 'foot_velocity', 'foot_error', 'torque_margin')
         fields.update(zip(keys, map(np.asarray, zip(*self.steps))))
+        if self.task is not None:
+            # Valid decisions stay aligned with PPO. Save the failed call on
+            # its own clock, even if the very first policy call failed.
+            fields.update(self.failed_call)
+            for key in sorted(set().union(*self.attempts)):
+                fields['attempt_'+key] = np.asarray([row.get(key, np.nan) for row in self.attempts])
+            summary.update(policy_timeout_s=self.timeout_s, policy_attempts=len(self.attempts),
+                           policy_deadline_exceeded=self.deadline_exceeded,
+                           policy_failure=self.policy_failure)
         np.savez_compressed(out/'tuning.npz', **fields, update_s=mpc.updates,
                             qp_residuals=mpc.residuals)
         accepted = bool('mid_speed_mps' in summary and acceptance(summary)) if fast else None

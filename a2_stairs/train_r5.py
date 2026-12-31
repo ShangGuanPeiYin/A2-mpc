@@ -26,6 +26,7 @@ from .r5_curriculum import Curriculum, LidarCurriculum
 from .r5_ppo import HYPER, PPO, VERSION, load_policy, read_checkpoint
 from .r5_reward import score
 from .r5_tasks import Courses, TASKS, ascent, exam
+from .tuning import R5_TIMEOUT_S
 from .train_tuning import R4_SHA256, StopBudget, log, snapshot, wall_limit, write_json
 
 
@@ -39,6 +40,26 @@ B45_LATEST = '0bab187a8e5ac66ffd8f2f9826d7a5104f1dff994f620d954af6341648acdcb0'
 B45_FROZEN = '1d4b7a9702748b216d92224ec056581467f8fb1ff5d18b9f488d64e9e042f05a'
 SHARES = dict(walk=15, turn=10, arc=15, up=40, down=20)
 MAX_OSQP_RETRIES = 3
+MAX_TIMEOUT_RETRIES = 2
+MAX_TIMEOUT_RETRIES_PER_UPDATE = 4
+
+# Last completed update before arc-000405 timed out. Unlike a course migration
+# this changes neither quotas nor curriculum state. Only the deadline, tracing
+# and timeout handling may differ from this exact archived snapshot.
+U67_LATEST = '67ff9a585888c78a89d8b91029038f946afaed814237048b5e4db6da085b1b1c'
+TIMEOUT_PATCH = {'r5_ppo.py', 'tuning.py', 'train_r5.py', 'r5_long_storage.py'}
+
+
+def check_timeout_migration(meta, contract):
+    previous = meta['contract']
+    old, new = previous['source'], contract['source']
+    changed = {name for name in old if old[name] != new.get(name)}
+    if (meta['updates'] != 67 or meta['pending'] or meta['completed'] or
+            meta['init'] != 'R5-B' or previous['curriculum'] != 4 or
+            previous['target_updates'] != 3045 or not meta['courses']['contact_height_align']
+            or old.keys() != new.keys() or not changed <= TIMEOUT_PATCH
+            or dict(previous, source=new) != contract):
+        raise ValueError('incompatible R5 timeout migration contract')
 
 
 def migrate(agent, path, seed, *, update):
@@ -98,15 +119,9 @@ def simulate_job(job):
     torch.set_num_threads(1)
     if digest(job.checkpoint) != job.sha:
         raise RuntimeError('policy changed during collection')
-    actor = load_policy(job.checkpoint)
+    policy = load_policy(job.checkpoint, sample=job.seed is not None)
     if job.seed is not None:
         torch.manual_seed(job.seed)
-
-    def policy(obs):
-        mean = actor(obs)
-        if job.seed is None:
-            return mean
-        return torch.distributions.Normal(torch.from_numpy(mean), HYPER['std']).sample().numpy()
 
     start = time.monotonic()
     lidar = job.task == 'up' and job.options.get('controller') == 'v4'
@@ -126,17 +141,28 @@ def simulate_job(job):
                  and not row['policy_active'] and row.get('mpc_fallbacks', 0) > 0
                  and row['reason'] == 'V4 control guard: missing MPC timestamp'
                  and row.get('policy_disable_reason') == 'tuned MPC: OSQP: maximum iterations reached')
-    if lidar and (job.seed is None or retryable) and invalid:
+    # Only a measured deadline miss may be replayed. Never retry exceptions
+    # thrown by the callback itself, solver failures or nonfinite trajectories.
+    timeout = (row.get('policy_deadline_exceeded') is True and not row['policy_active']
+               and not row['runtime_error'] and 'nonfinite' not in row['reason']
+               and row['policy_failure']['wall_s'] > row['policy_timeout_s'] == R5_TIMEOUT_S
+               and row['policy_attempts'] == row['policy_decisions'] + 1)
+    if timeout or (lidar and (job.seed is None or retryable) and invalid):
         # A failed frozen trial must count against its gate even if no policy
         # action was executed. Never fabricate PPO targets for a truncated trace.
         info = dict(task=job.task, options=job.options, seed=None, sha256=job.sha,
                     seconds=time.monotonic()-start, steps=row['policy_decisions'],
                     success=row['success'], passed=False, critical=True,
                     reason=row.get('policy_disable_reason') or row['reason'],
-                    fallbacks=row.get('mpc_fallbacks', 0), legacy_pass=row['legacy_pass'],
-                    assessment=dict(row['v4_assessment'], critical=True),
+                    fallbacks=row.get('mpc_fallbacks', 0), legacy_pass=row.get('legacy_pass', False),
+                    assessment=dict(row.get('v4_assessment', {}), critical=True),
                     reward=None, terms=None, gains=None)
-        if retryable:
+        if timeout:
+            # policy_decisions contains only successfully produced actions.
+            info.update(seed=job.seed, policy_deadline_exceeded=True,
+                        policy_timeout_s=row['policy_timeout_s'], policy_failure=row['policy_failure'],
+                        charged_steps=row['policy_attempts'], simulator_reason=row['reason'])
+        elif retryable:
             info.update(seed=job.seed, simulator_reason=row['reason'])
         write_json(job.out/'episode.json', info)
         return info, None
@@ -219,9 +245,14 @@ class Training:
         self.target_updates = self.storage = None
         self.completed = False
         self.osqp_retries = 0
+        self.timeout_retries = self.training_timeouts = self.eval_timeouts = 0
+        self.discarded_steps = 0
 
     def status(self, reason):
         data = dict(reason=reason, updates=self.updates, policy_steps=self.used,
+                    training_timeouts=self.training_timeouts, eval_timeouts=self.eval_timeouts,
+                    timeout_retries_this_update=self.timeout_retries, discarded_steps=self.discarded_steps,
+                    charged_steps=self.used + self.discarded_steps,
                     elapsed_s=time.monotonic()-self.start, pending_eval=self.pending,
                     init=self.init, **asdict(self.courses))
         if self.loss_mode and self.origin is not None:
@@ -255,10 +286,13 @@ class Training:
         v4_source = vars(args).get('migrate_v4')
         long_source = vars(args).get('migrate_v4_long')
         migration = long_source or v4_source or vars(args).get('migrate_r5b')
-        if args.resume or migration:
+        timeout_source = vars(args).get('migrate_timeout_67')
+        if timeout_source and digest(timeout_source) != U67_LATEST:
+            raise ValueError('expected archived R5 u67 latest.pt')
+        if args.resume or migration or timeout_source:
             start = 45 if long_source else 40 if v4_source else 20
             meta = (migrate(self.agent, migration, args.seed, update=start) if migration
-                    else self.agent.restore(args.resume))
+                    else self.agent.restore(timeout_source or args.resume))
             previous = meta['contract']
             self.lidar = bool(v4_source) or previous.get('curriculum') in (3, 4)
             if long_source or previous.get('curriculum') == 4:
@@ -298,7 +332,9 @@ class Training:
                     self.courses = Curriculum(**meta['courses'])
             else:
                 self.courses = Courses(**meta['courses'])
-            if not migration and not args.audit and previous != self.contract:
+            if timeout_source:
+                check_timeout_migration(meta, self.contract)
+            elif not migration and not args.audit and previous != self.contract:
                 raise ValueError('resume contract mismatch')
             self.updates, self.pending, self.init = meta['updates'], meta['pending'], meta['init']
         if args.audit and args.resume:
@@ -318,7 +354,7 @@ class Training:
             needed = allocation(self.courses.steps, self.args.steps_per_task, self.updates)
         obtained = Counter()
         episodes = []
-        self.osqp_retries = 0
+        self.osqp_retries = self.timeout_retries = 0
         sha = digest(self.latest)
         if self.lidar:
             snapshot(self.latest, self.out/f'collection-{self.updates+1:06d}.pt')
@@ -342,8 +378,13 @@ class Training:
                                     self.loss_mode, retry_osqp=self.storage is not None))
             self.reserve(len(jobs))
             for job, (info, arrays) in zip(jobs, pool.map(simulate_job, jobs, chunksize=1)):
+                attempts = 0
                 while arrays is None:
-                    job = self.retry_osqp(job, info)
+                    if info.get('policy_deadline_exceeded'):
+                        job = self.retry_timeout(job, info, attempts)
+                        attempts += 1
+                    else:
+                        job = self.retry_osqp(job, info)
                     info, arrays = pool.map(simulate_job, [job], chunksize=1)[0]
                 batch = self.agent.rollout(*arrays)
                 episodes.append(batch)
@@ -363,6 +404,32 @@ class Training:
         for task in TASKS:
             self.courses.steps[task] += obtained[task]
         return episodes
+
+    def retry_timeout(self, job, info, attempts):
+        """Keep every failed attempt. Replay the identical scene, actor and RNG stream."""
+        if (job.seed is None or not info.get('policy_deadline_exceeded')
+                or job.seed != info['seed'] or job.sha != info['sha256']
+                or job.out.parent != self.out or job.out.is_symlink()):
+            raise RuntimeError('invalid timeout replay request')
+        self.training_timeouts += 1
+        self.discarded_steps += info['charged_steps']
+        can_retry = (attempts < MAX_TIMEOUT_RETRIES and
+                     self.timeout_retries < MAX_TIMEOUT_RETRIES_PER_UPDATE)
+        evidence = self.out/'timeouts'
+        evidence.mkdir(exist_ok=True)
+        if evidence.is_symlink():
+            raise ValueError('invalid timeout archive path')
+        dest = evidence/f'{job.out.name}-attempt-{attempts+1}'
+        job.out.rename(dest)
+        log(self.out/'discarded.jsonl', dict(update=self.updates+1, **info, retries_used=attempts,
+                                            retry_seed=job.seed if can_retry else None,
+                                            evidence=str(dest.relative_to(self.out))))
+        if not can_retry:
+            raise RuntimeError(f'{job.out.name}: R5 policy timeout retry limit reached')
+        self.reserve(1)
+        self.timeout_retries += 1
+        self.status('retrying_timeout')
+        return job
 
     def retry_osqp(self, job, info):
         """Resample exploration noise only. Do not train on truncated guard traces."""
@@ -400,7 +467,8 @@ class Training:
         self.reserve(len(jobs))
         self.status('confirming' if reuse else 'auditing' if audit else 'evaluating')
         rows = [result[0] for result in pool.map(simulate_job, jobs, chunksize=1)]
-        self.used += sum(row['steps'] for row in rows)
+        self.eval_timeouts += sum(bool(row.get('policy_deadline_exceeded')) for row in rows)
+        self.used += sum(row.get('charged_steps', row['steps']) for row in rows)
         if reuse:
             fresh = iter(rows)
             rows = [reuse[seen.index(c)] if c in seen else next(fresh) for c in cases]
@@ -477,6 +545,7 @@ class Training:
                     stats.update(target_percent=SHARES, loss_weight='equal',
                                  cumulative_percent={t: 100*n/sum(cumulative.values())
                                                      for t,n in cumulative.items()})
+                stats['timeout_retries'] = self.timeout_retries
                 if self.storage:
                     stats['osqp_retries'] = self.osqp_retries
                 self.updates += 1
@@ -496,6 +565,8 @@ def main():
     source = p.add_mutually_exclusive_group()
     source.add_argument('--init-r4', type=Path)
     source.add_argument('--resume', type=Path)
+    source.add_argument('--migrate-timeout-67', type=Path,
+                        help='restore the archived pre-timeout R5 update 67 under the new deadline')
     source.add_argument('--migrate-r5b', type=Path, help='start v2 from archived R5-B u20 latest.pt')
     source.add_argument('--migrate-v4', type=Path, help='switch ascent to LiDAR from archived R5-B u40 latest.pt')
     source.add_argument('--migrate-v4-long', type=Path,
@@ -527,11 +598,14 @@ def main():
         args.out = new_run('r5')
     trainer = Training(args)
     directory = Path(__file__).resolve().parent
-    parent = args.resume or args.init_r4 or args.migrate_r5b or args.migrate_v4 or args.migrate_v4_long
+    parent = (args.resume or args.init_r4 or args.migrate_r5b or args.migrate_v4
+              or args.migrate_v4_long or args.migrate_timeout_67)
     write_json(args.out/'config.json', dict(contract=trainer.contract, command=sys.argv,
                revision=subprocess.check_output(['git','rev-parse','HEAD'], cwd=directory,text=True).strip(),
                source={f.name:digest(f) for f in directory.glob('*.py')},
                parent=digest(parent) if parent else None, torch=str(torch.__version__),
+               policy_timeout_s=R5_TIMEOUT_S, timeout_retries_per_episode=MAX_TIMEOUT_RETRIES,
+               timeout_retries_per_update=MAX_TIMEOUT_RETRIES_PER_UPDATE,
                workers=args.workers, numpy=np.__version__, python=sys.version))
     signal.signal(signal.SIGALRM, wall_limit)
     signal.alarm(args.wall_seconds)
