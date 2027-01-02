@@ -22,7 +22,7 @@ import torch
 
 from .eval_tuning import CASES, digest, run_episode, run_v4_episode
 from .outputs import new_run
-from .r5_curriculum import Curriculum, LidarCurriculum
+from .r5_curriculum import Curriculum, LidarCurriculum, course_result
 from .r5_ppo import HYPER, PPO, VERSION, load_policy, read_checkpoint
 from .r5_reward import score
 from .r5_tasks import Courses, TASKS, ascent, exam
@@ -48,6 +48,32 @@ MAX_TIMEOUT_RETRIES_PER_UPDATE = 4
 # and timeout handling may differ from this exact archived snapshot.
 U67_LATEST = '67ff9a585888c78a89d8b91029038f946afaed814237048b5e4db6da085b1b1c'
 TIMEOUT_PATCH = {'r5_ppo.py', 'tuning.py', 'train_r5.py', 'r5_long_storage.py'}
+
+
+# The live run advances while we validate this change. Pin its immutable
+# configuration rather than a stale checkpoint number. The launcher locks the
+# run, copies latest.pt and records its exact digest after the old writer exits.
+QUALITY_PARENT_CONFIG = '16e0b7c657aac4e044627bf6bb1d7e91f782a49d2ec50b8a31525548c3d49ef6'
+QUALITY_PATCH = {'train_r5.py', 'r5_curriculum.py'}
+PROMOTION = 'lidar-ascent-quality'
+
+
+def check_quality_migration(path, meta, contract):
+    config = path.with_name('config.json')
+    if path.name != 'latest.pt' or digest(config) != QUALITY_PARENT_CONFIG:
+        raise ValueError('unexpected quality migration source')
+    status = json.loads(path.with_name('status.json').read_text())
+    previous = meta['contract']
+    old, new = previous['source'], contract['source']
+    changed = {name for name in old if old[name] != new.get(name)}
+    if (previous != json.loads(config.read_text())['contract']
+            or old.keys() != new.keys() or not changed <= QUALITY_PATCH
+            or dict(previous, source=new, promotion=PROMOTION) != contract
+            or meta['init'] != 'R5-B' or meta['completed']
+            or not (67 <= meta['updates'] == status['updates'] < 3045)
+            or meta['pending'] != status['pending_eval']
+            or not meta['courses']['contact_height_align']):
+        raise ValueError('incompatible quality migration contract')
 
 
 def check_timeout_migration(meta, contract):
@@ -111,7 +137,10 @@ def lidar_assessment(row):
     if not record or row['policy_pass'] != (not failures):
         raise ValueError('missing or inconsistent V4 assessment')
     critical = record['critical'] or bool(set(failures) - {'loss_budget', 'continuous_loss'})
-    return dict(record, failures=failures, critical=critical, strict_failures=gate['strict_failures'])
+    return dict(record, failures=failures, critical=critical, strict_failures=gate['strict_failures'],
+                contact_critical=record['critical'], min_loaded_edge_m=row.get('min_loaded_edge_m'),
+                policy_active=row.get('policy_active', False), runtime_error=row.get('runtime_error', True),
+                policy_disabled=row.get('policy_disabled', True))
 
 
 def simulate_job(job):
@@ -287,12 +316,13 @@ class Training:
         long_source = vars(args).get('migrate_v4_long')
         migration = long_source or v4_source or vars(args).get('migrate_r5b')
         timeout_source = vars(args).get('migrate_timeout_67')
+        quality_source = vars(args).get('migrate_quality')
         if timeout_source and digest(timeout_source) != U67_LATEST:
             raise ValueError('expected archived R5 u67 latest.pt')
-        if args.resume or migration or timeout_source:
+        if args.resume or migration or timeout_source or quality_source:
             start = 45 if long_source else 40 if v4_source else 20
             meta = (migrate(self.agent, migration, args.seed, update=start) if migration
-                    else self.agent.restore(timeout_source or args.resume))
+                    else self.agent.restore(quality_source or timeout_source or args.resume))
             previous = meta['contract']
             self.lidar = bool(v4_source) or previous.get('curriculum') in (3, 4)
             if long_source or previous.get('curriculum') == 4:
@@ -332,7 +362,11 @@ class Training:
                     self.courses = Curriculum(**meta['courses'])
             else:
                 self.courses = Courses(**meta['courses'])
-            if timeout_source:
+            if self.lidar and (quality_source or long_source or v4_source or previous.get('promotion')):
+                self.contract.update(promotion=PROMOTION)
+            if quality_source:
+                check_quality_migration(quality_source, meta, self.contract)
+            elif timeout_source:
                 check_timeout_migration(meta, self.contract)
             elif not migration and not args.audit and previous != self.contract:
                 raise ValueError('resume contract mismatch')
@@ -477,9 +511,16 @@ class Training:
         before = courses.levels.copy()
         decision = None
         if not audit:
+            if isinstance(courses, LidarCurriculum):
+                for row in rows:
+                    row.update(course_result(row))
             decision = courses.observe(rows if self.loss_mode else passed)
         report = dict(update=self.updates, audit=audit, sha256=sha, before=before,
                       after=courses.levels, passed=passed, decision=decision, cases=rows)
+        if not audit and isinstance(courses, LidarCurriculum):
+            report['course_passed'] = {
+                t: all(r['course_passed'] and not r['course_critical'] and r['fallbacks'] == 0
+                       for r in rows if r['task'] == t) for t in TASKS}
         if reuse:
             report.update(confirmed=mastered(courses), reused_indices=[
                 i for i, c in enumerate(cases) if c in seen])
@@ -565,6 +606,8 @@ def main():
     source = p.add_mutually_exclusive_group()
     source.add_argument('--init-r4', type=Path)
     source.add_argument('--resume', type=Path)
+    source.add_argument('--migrate-quality', type=Path,
+                        help='switch the archived V4 continuation to the ascent quality curriculum')
     source.add_argument('--migrate-timeout-67', type=Path,
                         help='restore the archived pre-timeout R5 update 67 under the new deadline')
     source.add_argument('--migrate-r5b', type=Path, help='start v2 from archived R5-B u20 latest.pt')
@@ -599,7 +642,7 @@ def main():
     trainer = Training(args)
     directory = Path(__file__).resolve().parent
     parent = (args.resume or args.init_r4 or args.migrate_r5b or args.migrate_v4
-              or args.migrate_v4_long or args.migrate_timeout_67)
+              or args.migrate_v4_long or args.migrate_timeout_67 or args.migrate_quality)
     write_json(args.out/'config.json', dict(contract=trainer.contract, command=sys.argv,
                revision=subprocess.check_output(['git','rev-parse','HEAD'], cwd=directory,text=True).strip(),
                source={f.name:digest(f) for f in directory.glob('*.py')},

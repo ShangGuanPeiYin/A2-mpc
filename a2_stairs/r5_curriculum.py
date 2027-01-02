@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import math
 import random
 
+from .r5_acceptance import CONTINUOUS_LIMIT, LOSS_FRACTION, LOSS_LIMIT
 from .r5_tasks import TASKS, DIRECTIONS, descent, exam, flat
 
 STAIRS = (3, 6, 10, 20)
@@ -18,6 +19,41 @@ COMBINED = ((1, 1, 1), (1, 2, 2), (2, 2, 2), (2, 3, 2))
 UP_AXES = ('friction', 'height', 'map', 'combined')
 UP_WEIGHTS = {'skill': 20, 'friction': 25, 'height': 18, 'map': 17, 'combined': 20}
 FLAT_WEIGHTS = {'skill': 60, 'friction': 40}
+
+
+def course_result(row):
+    """Derive a curriculum-only decision. Never alter the scored rollout or audit."""
+    critical = row.get('critical', False) or row['fallbacks'] > 0
+    result = dict(course_passed=row['passed'] and not critical,
+                  course_critical=critical, quality_flags=[])
+    if row['task'] != 'up' or row['options'].get('controller') != 'v4':
+        return result
+    record = row.get('assessment') or {}
+    failures = set(record.get('failures', ()))
+    quality = failures & {'continuous_loss', 'min_loaded_edge_m'}
+    if not quality or failures != quality:
+        return result
+    # An edge *measurement* is required: the strict gate also reports a
+    # missing edge value with the same failure code. A point on or outside
+    # the tread is not a small positive clearance.
+    edge = record.get('min_loaded_edge_m')
+    total = record.get('unplanned_loss_s')
+    longest = record.get('longest_loss_s')
+    fraction = record.get('loss_fraction')
+    valid = (row.get('success') is True and not row['fallbacks']
+             and record.get('completed') is True and record.get('contact_critical') is False
+             and record.get('policy_active') is True and record.get('policy_disabled') is False
+             and record.get('runtime_error') is False
+             and record.get('under_two_s') == record.get('multi_loss_s') == 0
+             and all(type(x) in (float, int) and math.isfinite(x)
+                     for x in (edge, total, longest, fraction))
+             and edge > 0 and 0 <= longest <= total <= LOSS_LIMIT
+             and 0 <= fraction <= LOSS_FRACTION
+             and ('continuous_loss' in quality) == (longest > CONTINUOUS_LIMIT)
+             and row.get('critical') == ('min_loaded_edge_m' in quality)
+             and set(record.get('strict_failures', ())) <= {'unplanned_loss_s', 'min_loaded_edge_m'})
+    return dict(course_passed=valid, course_critical=not valid,
+                quality_flags=sorted(quality) if valid else [])
 
 
 def _initial():
@@ -167,8 +203,9 @@ class Curriculum:
                 or type(r['critical']) is not bool or type(r['fallbacks']) is not int
                 or r['fallbacks'] < 0 for r, job in zip(rows, jobs)):
             raise ValueError('incomplete or mismatched frozen evaluation')
-        severe = [r['critical'] or r['fallbacks'] > 0 for r in rows]
-        passed = [r['passed'] and not bad for r, bad in zip(rows, severe)]
+        decisions = [course_result(row) for row in rows]
+        severe = [r['course_critical'] for r in decisions]
+        passed = [r['course_passed'] for r in decisions]
         report = {}
         for task, slots in anchors.items():
             if all(passed[i] for i in slots):
@@ -231,7 +268,7 @@ class Curriculum:
 
 @dataclass
 class LidarCurriculum(Curriculum):
-    """Same gates and quotas. The ascent route must earn its own promotions."""
+    """LiDAR ascent keeps separate quality and promotion decisions."""
     contact_height_align: bool = False
 
     @classmethod
